@@ -1,0 +1,6 @@
+// Regression for exp14: BrandedVec provenance copied via `let` MUST still fail cross-region
+fn cross_copy(mut g1: Vec<i64>, mut g2: Vec<i64>) -> i64 {
+    let id1 = brand_push(mut g1, 42)
+    let id_copy = id1
+    brand_get(g2, id_copy)
+}

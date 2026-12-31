@@ -1,0 +1,10 @@
+// Regression for exp9: mutating loop index past bound before indexing MUST FAIL
+@tier(sealed)
+fn bad_idx(xs: [i64]) -> i64 {
+    let mut i = 0
+    while i < xs.len {
+        i = i + 100
+        let v = xs[i]
+    }
+    i
+}

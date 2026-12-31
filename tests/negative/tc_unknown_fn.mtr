@@ -1,0 +1,4 @@
+// Regression: fail-closed typechecker rejects unknown function calls
+fn f() -> i64 {
+    totally_nonexistent_fn(123, 456)
+}

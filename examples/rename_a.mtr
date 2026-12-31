@@ -1,4 +1,5 @@
 @tier(sealed)
+@overflow(wrap)
 total fn compute_score(xs: [i64]) -> i64 {
     let mut acc = 0
     let mut i = 0

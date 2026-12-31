@@ -3,9 +3,6 @@ use crate::lexer::Span;
 use crate::types::Diagnostic;
 use std::collections::{HashMap, HashSet};
 
-/// Zero-SMT deterministic interval + symbolic upper/lower-bound verifier.
-/// Unifies Blood's fast abstract interpretation (`compiler/prove`) with
-/// Rattle's proof-driven bounds-check elimination!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval {
     pub lo: i128,
@@ -19,17 +16,16 @@ impl Interval {
     pub fn join(self, other: Self) -> Self {
         Self { lo: self.lo.min(other.lo), hi: self.hi.max(other.hi) }
     }
+    pub fn fits_i64(self) -> bool {
+        self.lo >= i64::MIN as i128 && self.hi <= i64::MAX as i128
+    }
 }
 
-/// Symbolic relational facts: var -> set of strict upper bounds (e.g. `i < n` stored as `(i, n)`).
 #[derive(Debug, Clone, Default)]
 pub struct FactState {
     pub intervals: HashMap<String, Interval>,
-    /// `lt_facts` contains `(a, b)` meaning `a < b` holds on this path.
     pub lt_facts: HashSet<(String, String)>,
-    /// `le_facts` contains `(a, b)` meaning `a <= b` holds on this path.
     pub le_facts: HashSet<(String, String)>,
-    /// `len_alias`: maps `len_var -> arr_name` when `let n = arr.len`.
     pub len_aliases: HashMap<String, String>,
 }
 
@@ -69,6 +65,14 @@ impl FactState {
                 let rkey = expr_sym_key(right);
                 match (op, lkey, rkey, left.as_ref(), right.as_ref()) {
                     (BinOp::Lt, Some(a), Some(b), _, _) => {
+                        let b_hi = self.get_interval(&b).hi;
+                        if b_hi < i128::MAX {
+                            self.refine_lt_const(&a, b_hi);
+                        }
+                        let a_lo = self.get_interval(&a).lo;
+                        if a_lo > i128::MIN {
+                            self.refine_gt_const(&b, a_lo);
+                        }
                         self.lt_facts.insert((a.clone(), b.clone()));
                         self.le_facts.insert((a.clone(), b.clone()));
                         if let Some(arr) = self.len_aliases.get(&b).cloned() {
@@ -76,13 +80,29 @@ impl FactState {
                         }
                     }
                     (BinOp::Le, Some(a), Some(b), _, _) => {
+                        let b_hi = self.get_interval(&b).hi;
+                        self.refine_le_const(&a, b_hi);
+                        let a_lo = self.get_interval(&a).lo;
+                        self.refine_ge_const(&b, a_lo);
                         self.le_facts.insert((a, b));
                     }
                     (BinOp::Gt, Some(a), Some(b), _, _) => {
+                        let b_lo = self.get_interval(&b).lo;
+                        if b_lo > i128::MIN {
+                            self.refine_gt_const(&a, b_lo);
+                        }
+                        let a_hi = self.get_interval(&a).hi;
+                        if a_hi < i128::MAX {
+                            self.refine_lt_const(&b, a_hi);
+                        }
                         self.lt_facts.insert((b.clone(), a.clone()));
                         self.le_facts.insert((b, a));
                     }
                     (BinOp::Ge, Some(a), Some(b), _, _) => {
+                        let b_lo = self.get_interval(&b).lo;
+                        self.refine_ge_const(&a, b_lo);
+                        let a_hi = self.get_interval(&a).hi;
+                        self.refine_le_const(&b, a_hi);
                         self.le_facts.insert((b, a));
                     }
                     (BinOp::Lt, Some(a), None, _, Expr::Int(c, _)) => self.refine_lt_const(&a, *c),
@@ -99,12 +119,10 @@ impl FactState {
         }
     }
 
-    /// Returns true if `a < b` is strictly proven by our relational closure.
     fn proves_lt(&self, a: &str, b: &str) -> bool {
         if self.lt_facts.contains(&(a.into(), b.into())) {
             return true;
         }
-        // Transitivity 1-hop: a < m && m <= b, or a <= m && m < b
         for (x, y) in &self.lt_facts {
             if x == a && self.le_facts.contains(&(y.clone(), b.into())) {
                 return true;
@@ -113,7 +131,6 @@ impl FactState {
                 return true;
             }
         }
-        // Check len alias: `b` might be `arr.len` while we proved `a < n` and `n == arr.len`
         if let Some(arr) = b.strip_suffix(".len") {
             for (alias, target) in &self.len_aliases {
                 if target == arr && self.proves_lt(a, alias) {
@@ -121,7 +138,6 @@ impl FactState {
                 }
             }
         }
-        // Constant comparison
         if let (Some(ia), Some(ib)) = (self.intervals.get(a), self.intervals.get(b)) {
             if ia.hi < ib.lo {
                 return true;
@@ -131,8 +147,8 @@ impl FactState {
     }
 
     fn proves_non_neg(&self, e: &Expr) -> bool {
-        let iv = self.eval_interval(e);
-        iv.lo >= 0
+        let iv = self.eval_interval_exact(e);
+        iv.lo >= 0 && iv.fits_i64()
     }
 
     fn proves_index_safe(&self, arr_key: &str, idx_expr: &Expr) -> bool {
@@ -144,7 +160,6 @@ impl FactState {
             if self.proves_lt(&idx_key, &len_key) {
                 return true;
             }
-            // Check exact numeric range vs known len interval
             if let (Some(iv), Some(lv)) = (self.intervals.get(&idx_key), self.intervals.get(&len_key)) {
                 if iv.lo >= 0 && iv.hi < lv.lo {
                     return true;
@@ -154,7 +169,8 @@ impl FactState {
         false
     }
 
-    fn eval_interval(&self, e: &Expr) -> Interval {
+    /// Exact unbounded i128 interval evaluation (NEVER clamps prematurely so overflow checks are sound!).
+    fn eval_interval_exact(&self, e: &Expr) -> Interval {
         match e {
             Expr::Int(v, _) => Interval::exact(*v),
             Expr::Var(n, _) => self.get_interval(n),
@@ -166,20 +182,45 @@ impl FactState {
                 }
             }
             Expr::Bin { op, left, right, .. } => {
-                let a = self.eval_interval(left);
-                let b = self.eval_interval(right);
+                if *op == BinOp::Sub {
+                    if let (Some(lk), Some(rk)) = (expr_sym_key(left), expr_sym_key(right)) {
+                        if lk == rk {
+                            return Interval::exact(0);
+                        }
+                    }
+                }
+                let a = self.eval_interval_exact(left);
+                let b = self.eval_interval_exact(right);
                 match op {
                     BinOp::Add => Interval {
-                        lo: a.lo.saturating_add(b.lo).max(i64::MIN as i128),
-                        hi: a.hi.saturating_add(b.hi).min(i64::MAX as i128),
+                        lo: a.lo.saturating_add(b.lo),
+                        hi: a.hi.saturating_add(b.hi),
                     },
                     BinOp::Sub => Interval {
-                        lo: a.lo.saturating_sub(b.hi).max(i64::MIN as i128),
-                        hi: a.hi.saturating_sub(b.lo).min(i64::MAX as i128),
+                        lo: a.lo.saturating_sub(b.hi),
+                        hi: a.hi.saturating_sub(b.lo),
                     },
-                    BinOp::Div if b.lo > 0 && a.lo >= 0 => Interval {
+                    BinOp::Mul => {
+                        let p1 = a.lo.saturating_mul(b.lo);
+                        let p2 = a.lo.saturating_mul(b.hi);
+                        let p3 = a.hi.saturating_mul(b.lo);
+                        let p4 = a.hi.saturating_mul(b.hi);
+                        Interval {
+                            lo: p1.min(p2).min(p3).min(p4),
+                            hi: p1.max(p2).max(p3).max(p4),
+                        }
+                    }
+                    BinOp::Div if b.lo > 0 && a.lo >= 0 && a.fits_i64() => Interval {
                         lo: a.lo / b.hi,
                         hi: a.hi / b.lo,
+                    },
+                    BinOp::Mod if b.lo > 0 && a.lo >= 0 && a.fits_i64() => Interval {
+                        lo: 0,
+                        hi: b.hi - 1,
+                    },
+                    BinOp::BitAnd if b.lo >= 0 && b.hi <= i64::MAX as i128 => Interval {
+                        lo: 0,
+                        hi: if a.lo >= 0 { a.hi.min(b.hi) } else { b.hi },
                     },
                     _ => Interval::ANY_I64,
                 }
@@ -222,15 +263,16 @@ fn expr_sym_key(e: &Expr) -> Option<String> {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProofCert {
-    /// Source `(line, col)` spans of indexing expressions PROVEN in-bounds (runtime check ELIDED!).
     pub elided_bounds_checks: HashSet<(usize, usize)>,
-    /// Total indexing sites examined.
+    pub proved_div_sites: HashSet<(usize, usize)>,
+    /// Expression spans whose arithmetic is PROVED free of signed i64 overflow!
+    pub no_wrap_sites: HashSet<(usize, usize)>,
+    /// Expression spans whose left operand is PROVED >= 0 (enables `% 2^k -> & (2^k - 1)`!).
+    pub non_neg_lhs_sites: HashSet<(usize, usize)>,
+    /// Functions where EVERY arithmetic op is proved overflow-free (or explicitly `@overflow(wrap)`).
+    pub no_wrap_fns: HashSet<String>,
     pub total_index_sites: usize,
-    /// Total division sites proved non-zero.
-    pub proved_div_sites: usize,
-    /// Total `ensures` obligations proved.
     pub proved_ensures: usize,
-    /// Per-function verified tier achieved.
     pub fn_tiers: HashMap<String, VerifyTier>,
 }
 
@@ -252,9 +294,20 @@ pub fn prove_program(prog: &Program) -> (ProofCert, Vec<Diagnostic>) {
             facts.assume_expr(req);
         }
 
-        let tail_expr = check_block_prove(&f.body, f, &mut facts, &mut cert, &mut diags);
+        let mut fn_had_unproved_wrap = false;
+        let tail_expr = check_block_prove(
+            &f.body,
+            f,
+            &mut facts,
+            &mut cert,
+            &mut fn_had_unproved_wrap,
+            &mut diags,
+        );
 
-        // Verify `ensures` clauses at function exit
+        if !fn_had_unproved_wrap && !f.overflow_wrap {
+            cert.no_wrap_fns.insert(f.name.clone());
+        }
+
         for ens in &f.ensures {
             let proved = check_ensures(ens, tail_expr, &facts);
             if proved {
@@ -264,14 +317,10 @@ pub fn prove_program(prog: &Program) -> (ProofCert, Vec<Diagnostic>) {
                     Diagnostic::err(
                         "E_ENSURES_UNPROVED",
                         "prover",
-                        format!(
-                            "failed to prove `ensures` contract on {} function '{}'",
-                            f.tier.as_str(),
-                            f.name
-                        ),
+                        format!("failed to prove `ensures` contract on {} function '{}'", f.tier.as_str(), f.name),
                         ens.span(),
                     )
-                    .with_hint("Tighten `requires` precondition, clamp the return expression, or simplify to linear interval bounds."),
+                    .with_hint("Tighten `requires`, clamp return expression, or simplify to linear interval bounds."),
                 );
             }
         }
@@ -285,7 +334,7 @@ pub fn prove_program(prog: &Program) -> (ProofCert, Vec<Diagnostic>) {
 fn check_ensures(ens: &Expr, tail: Option<&Expr>, facts: &FactState) -> bool {
     let mut exit_facts = facts.clone();
     if let Some(t) = tail {
-        let iv = facts.eval_interval(t);
+        let iv = facts.eval_interval_exact(t);
         exit_facts.intervals.insert("result".into(), iv);
         if let Some(tk) = expr_sym_key(t) {
             if let Some(rv) = facts.intervals.get(&tk) {
@@ -319,8 +368,8 @@ fn eval_fact_bool(e: &Expr, facts: &FactState) -> bool {
             eval_fact_bool(left, facts) || eval_fact_bool(right, facts)
         }
         Expr::Bin { op: BinOp::Ge, left, right, .. } => {
-            let a = facts.eval_interval(left);
-            let b = facts.eval_interval(right);
+            let a = facts.eval_interval_exact(left);
+            let b = facts.eval_interval_exact(right);
             if a.lo >= b.hi {
                 return true;
             }
@@ -330,8 +379,8 @@ fn eval_fact_bool(e: &Expr, facts: &FactState) -> bool {
             false
         }
         Expr::Bin { op: BinOp::Le, left, right, .. } => {
-            let a = facts.eval_interval(left);
-            let b = facts.eval_interval(right);
+            let a = facts.eval_interval_exact(left);
+            let b = facts.eval_interval_exact(right);
             if a.hi <= b.lo {
                 return true;
             }
@@ -341,8 +390,8 @@ fn eval_fact_bool(e: &Expr, facts: &FactState) -> bool {
             false
         }
         Expr::Bin { op: BinOp::Lt, left, right, .. } => {
-            let a = facts.eval_interval(left);
-            let b = facts.eval_interval(right);
+            let a = facts.eval_interval_exact(left);
+            let b = facts.eval_interval_exact(right);
             if a.hi < b.lo {
                 return true;
             }
@@ -352,8 +401,8 @@ fn eval_fact_bool(e: &Expr, facts: &FactState) -> bool {
             false
         }
         Expr::Bin { op: BinOp::Gt, left, right, .. } => {
-            let a = facts.eval_interval(left);
-            let b = facts.eval_interval(right);
+            let a = facts.eval_interval_exact(left);
+            let b = facts.eval_interval_exact(right);
             if a.lo > b.hi {
                 return true;
             }
@@ -366,17 +415,239 @@ fn eval_fact_bool(e: &Expr, facts: &FactState) -> bool {
     }
 }
 
+fn collect_assigned_vars_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::If { cond, then_blk, else_blk, .. } => {
+            collect_assigned_vars_expr(cond, out);
+            collect_assigned_vars(then_blk, out);
+            if let Some(eb) = else_blk {
+                collect_assigned_vars(eb, out);
+            }
+        }
+        Expr::While { cond, body, .. } => {
+            collect_assigned_vars_expr(cond, out);
+            collect_assigned_vars(body, out);
+        }
+        Expr::Block(b, _) => collect_assigned_vars(b, out),
+        Expr::Try { body, catch_body, .. } => {
+            collect_assigned_vars(body, out);
+            if let Some(cb) = catch_body {
+                collect_assigned_vars(cb, out);
+            }
+        }
+        Expr::Bin { left, right, .. } => {
+            collect_assigned_vars_expr(left, out);
+            collect_assigned_vars_expr(right, out);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_assigned_vars_expr(&a.expr, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_assigned_vars_expr(receiver, out);
+            for a in args {
+                collect_assigned_vars_expr(&a.expr, out);
+            }
+        }
+        Expr::Un { expr, .. } | Expr::Move(expr, _) | Expr::View(expr, _) | Expr::Len { obj: expr, .. } | Expr::Field { obj: expr, .. } => {
+            collect_assigned_vars_expr(expr, out);
+        }
+        Expr::Index { obj, idx, .. } => {
+            collect_assigned_vars_expr(obj, out);
+            collect_assigned_vars_expr(idx, out);
+        }
+        Expr::ArrayLit(es, _) => {
+            for x in es {
+                collect_assigned_vars_expr(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_assigned_vars(blk: &Block, out: &mut HashSet<String>) {
+    for s in &blk.stmts {
+        match s {
+            Stmt::Assign { target: AssignTarget::Var(v), value, .. } => {
+                out.insert(v.clone());
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::Assign { target: AssignTarget::Index(_, idx), value, .. } => {
+                collect_assigned_vars_expr(idx, out);
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::Assign { value, .. } | Stmt::Let { value, .. } => {
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::Expr { expr, .. } => collect_assigned_vars_expr(expr, out),
+            Stmt::Provide { body, .. } => collect_assigned_vars(body, out),
+            Stmt::Return { value: Some(v), .. } => collect_assigned_vars_expr(v, out),
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_assigned_vars_expr(t, out);
+    }
+}
+
+/// Checks whether a variable is assigned at most once unconditionally at top-level of `blk`,
+/// and NEVER assigned inside any nested block/branch/loop. Returns that sole top-level RHS.
+fn sole_top_level_assign<'a>(blk: &'a Block, var: &str) -> Option<&'a Expr> {
+    let mut found: Option<&'a Expr> = None;
+    for s in &blk.stmts {
+        match s {
+            Stmt::Assign { target: AssignTarget::Var(v), value, .. } => {
+                let mut rhs_assigned = HashSet::new();
+                collect_assigned_vars_expr(value, &mut rhs_assigned);
+                if rhs_assigned.contains(var) {
+                    return None;
+                }
+                if v == var {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(value);
+                }
+            }
+            Stmt::Let { value, .. } | Stmt::Assign { value, .. } => {
+                let mut nested = HashSet::new();
+                collect_assigned_vars_expr(value, &mut nested);
+                if nested.contains(var) {
+                    return None;
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                let mut nested = HashSet::new();
+                collect_assigned_vars_expr(expr, &mut nested);
+                if nested.contains(var) {
+                    return None;
+                }
+            }
+            Stmt::Provide { body, .. } => {
+                let mut nested = HashSet::new();
+                collect_assigned_vars(body, &mut nested);
+                if nested.contains(var) {
+                    return None;
+                }
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                let mut nested = HashSet::new();
+                collect_assigned_vars_expr(v, &mut nested);
+                if nested.contains(var) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        let mut nested = HashSet::new();
+        collect_assigned_vars_expr(t, &mut nested);
+        if nested.contains(var) {
+            return None;
+        }
+    }
+    found
+}
+
+fn body_assigns(blk: &Block, var: &str) -> bool {
+    let mut assigned = HashSet::new();
+    collect_assigned_vars(blk, &mut assigned);
+    assigned.contains(var)
+}
+
+fn body_strictly_increments_by(blk: &Block, var: &str) -> Option<i128> {
+    let rhs = sole_top_level_assign(blk, var)?;
+    if let Expr::Bin { op: BinOp::Add, left, right, .. } = rhs {
+        if matches!(left.as_ref(), Expr::Var(x, _) if x == var) {
+            if let Expr::Int(k, _) = right.as_ref() {
+                if *k > 0 {
+                    return Some(*k);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn body_strictly_increments(blk: &Block, var: &str) -> bool {
+    body_strictly_increments_by(blk, var).is_some()
+}
+
+fn body_strictly_decrements(blk: &Block, var: &str) -> bool {
+    let Some(rhs) = sole_top_level_assign(blk, var) else {
+        return false;
+    };
+    if let Expr::Bin { op: BinOp::Sub, left, right, .. } = rhs {
+        if matches!(left.as_ref(), Expr::Var(x, _) if x == var) {
+            if let Expr::Int(k, _) = right.as_ref() {
+                return *k > 0;
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a `while` loop strictly progresses toward termination (P0 fix for `exp1`).
+fn verify_loop_terminates(cond: &Expr, body: &Block, decreases: Option<&Expr>, overflow_wrap: bool) -> bool {
+    // Pattern 1: `while i < bound` (or `<=` when non-wrapping) where `i` strictly increases unconditionally
+    if let Expr::Bin { op, left, right, .. } = cond {
+        if matches!(op, BinOp::Lt | BinOp::Le) {
+            if *op == BinOp::Le && overflow_wrap {
+                return false;
+            }
+            if let Expr::Var(counter, _) = left.as_ref() {
+                let bound_unchanged = match right.as_ref() {
+                    Expr::Var(bv, _) => !body_assigns(body, bv),
+                    Expr::Len { obj, .. } => expr_sym_key(obj).map(|k| !body_assigns(body, &k)).unwrap_or(true),
+                    Expr::Int(_, _) => true,
+                    _ => false,
+                };
+                if bound_unchanged && body_strictly_increments(body, counter) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Pattern 2: `while n > 0` where `n` strictly decreases unconditionally
+    if let Expr::Bin { op: BinOp::Gt | BinOp::Ge, left, right, .. } = cond {
+        if let (Expr::Var(counter, _), Expr::Int(c, _)) = (left.as_ref(), right.as_ref()) {
+            if *c >= 0 && body_strictly_decrements(body, counter) {
+                if !overflow_wrap || *c > 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    // Pattern 3: explicit `decreases { v }` where `v` is lower-bounded by `cond` and strictly decreases
+    if let Some(Expr::Var(dv, _)) = decreases {
+        let lower_bounded = match cond {
+            Expr::Bin { op: BinOp::Gt, left, right, .. } => {
+                matches!(left.as_ref(), Expr::Var(x, _) if x == dv) && matches!(right.as_ref(), Expr::Int(c, _) if *c >= 0)
+            }
+            Expr::Bin { op: BinOp::Ge, left, right, .. } if !overflow_wrap => {
+                matches!(left.as_ref(), Expr::Var(x, _) if x == dv) && matches!(right.as_ref(), Expr::Int(c, _) if *c >= 0)
+            }
+            _ => false,
+        };
+        return lower_bounded && body_strictly_decrements(body, dv);
+    }
+    false
+}
+
 fn check_block_prove<'a>(
     blk: &'a Block,
     f: &FnDecl,
     facts: &mut FactState,
     cert: &mut ProofCert,
+    fn_had_wrap: &mut bool,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<&'a Expr> {
     for stmt in &blk.stmts {
         match stmt {
             Stmt::Let { name, value, .. } => {
-                check_expr_prove(value, f, facts, cert, diags);
+                check_expr_prove(value, f, facts, cert, fn_had_wrap, diags);
                 if let Expr::Len { obj, .. } = value {
                     if let Some(arr) = expr_sym_key(obj) {
                         facts.len_aliases.insert(name.clone(), arr.clone());
@@ -385,27 +656,32 @@ fn check_block_prove<'a>(
                         facts.le_facts.insert((format!("{}.len", arr), name.clone()));
                     }
                 } else {
-                    let iv = facts.eval_interval(value);
-                    facts.intervals.insert(name.clone(), iv);
+                    let iv = facts.eval_interval_exact(value);
+                    let clamped = if iv.fits_i64() { iv } else { Interval::ANY_I64 };
+                    facts.intervals.insert(name.clone(), clamped);
                 }
             }
             Stmt::Assign { target, value, .. } => {
-                check_expr_prove(value, f, facts, cert, diags);
+                check_expr_prove(value, f, facts, cert, fn_had_wrap, diags);
                 match target {
                     AssignTarget::Var(v) => {
-                        let iv = facts.eval_interval(value);
-                        // Preserve non-negativity across `i = i + 1` inside a loop!
+                        let iv = facts.eval_interval_exact(value);
+                        // Preserve non-negativity across `x = expr % 2^k` and `x = expr & mask`!
                         let keep_nonneg = matches!(
                             value,
                             Expr::Bin { op: BinOp::Add, left, right, .. }
                                 if matches!(left.as_ref(), Expr::Var(x, _) if x == v)
-                                    && facts.eval_interval(right).lo >= 0
+                                    && facts.eval_interval_exact(right).lo >= 0
                         ) && facts.get_interval(v).lo >= 0;
                         facts.invalidate_var(v);
-                        if keep_nonneg {
-                            facts.intervals.insert(v.clone(), Interval::NON_NEG);
-                        } else {
+                        if iv.lo >= 0 && iv.fits_i64() {
                             facts.intervals.insert(v.clone(), iv);
+                        } else if keep_nonneg {
+                            facts.intervals.insert(v.clone(), Interval::NON_NEG);
+                        } else if iv.fits_i64() {
+                            facts.intervals.insert(v.clone(), iv);
+                        } else {
+                            facts.intervals.insert(v.clone(), Interval::ANY_I64);
                         }
                     }
                     AssignTarget::Index(arr, idx) => {
@@ -414,20 +690,37 @@ fn check_block_prove<'a>(
                     AssignTarget::Field(_, _) => {}
                 }
             }
-            Stmt::Return { value: Some(v), .. } => {
-                check_expr_prove(v, f, facts, cert, diags);
+            Stmt::Return { value: Some(v), span } => {
+                check_expr_prove(v, f, facts, cert, fn_had_wrap, diags);
+                // P0 fix (`exp12`): EVERY early return MUST satisfy `ensures`!
+                if f.tier >= VerifyTier::Contracted {
+                    for ens in &f.ensures {
+                        if !check_ensures(ens, Some(v), facts) {
+                            diags.push(Diagnostic::err(
+                                "E_EARLY_RETURN_ENSURES",
+                                "prover",
+                                format!(
+                                    "early return in {} function '{}' violates `ensures` contract",
+                                    f.tier.as_str(),
+                                    f.name
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                }
             }
             Stmt::Provide { body, .. } => {
-                let _ = check_block_prove(body, f, facts, cert, diags);
+                let _ = check_block_prove(body, f, facts, cert, fn_had_wrap, diags);
             }
             Stmt::Expr { expr, .. } => {
-                check_expr_prove(expr, f, facts, cert, diags);
+                check_expr_prove(expr, f, facts, cert, fn_had_wrap, diags);
             }
             _ => {}
         }
     }
     if let Some(tail) = &blk.tail {
-        check_expr_prove(tail, f, facts, cert, diags);
+        check_expr_prove(tail, f, facts, cert, fn_had_wrap, diags);
         Some(tail.as_ref())
     } else {
         None
@@ -451,10 +744,7 @@ fn check_index_site(
             Diagnostic::err(
                 "E_BOUNDS_UNPROVED",
                 "prover",
-                format!(
-                    "sealed function '{}' indexes '{}' without a proof that 0 <= index < {}.len",
-                    f.name, arr_key, arr_key
-                ),
+                format!("sealed function '{}' indexes '{}' without proving 0 <= index < {}.len", f.name, arr_key, arr_key),
                 span,
             )
             .with_hint(format!("Guard with `if i < {}.len` / `while i < {}.len` or add `requires {{ i >= 0 && i < {}.len }}`.", arr_key, arr_key, arr_key)),
@@ -467,79 +757,217 @@ fn check_expr_prove(
     f: &FnDecl,
     facts: &mut FactState,
     cert: &mut ProofCert,
+    fn_had_wrap: &mut bool,
     diags: &mut Vec<Diagnostic>,
 ) {
     match expr {
         Expr::Index { obj, idx, span } => {
-            check_expr_prove(obj, f, facts, cert, diags);
-            check_expr_prove(idx, f, facts, cert, diags);
+            check_expr_prove(obj, f, facts, cert, fn_had_wrap, diags);
+            check_expr_prove(idx, f, facts, cert, fn_had_wrap, diags);
             if let Some(arr_key) = expr_sym_key(obj) {
                 check_index_site(&arr_key, idx, f, facts, cert, diags, *span);
             }
         }
         Expr::Bin { op: BinOp::Div | BinOp::Mod, left, right, span } => {
-            check_expr_prove(left, f, facts, cert, diags);
-            check_expr_prove(right, f, facts, cert, diags);
-            let riv = facts.eval_interval(right);
-            if riv.lo > 0 || riv.hi < 0 {
-                cert.proved_div_sites += 1;
-            } else if f.tier >= VerifyTier::Sealed {
+            check_expr_prove(left, f, facts, cert, fn_had_wrap, diags);
+            check_expr_prove(right, f, facts, cert, fn_had_wrap, diags);
+            let liv = facts.eval_interval_exact(left);
+            let riv = facts.eval_interval_exact(right);
+            if liv.lo >= 0 && liv.fits_i64() {
+                cert.non_neg_lhs_sites.insert((span.line, span.col));
+            }
+            let nonzero = riv.lo > 0 || riv.hi < 0;
+            // P0 fix (`exp2`): check INT64_MIN / -1 overflow trap!
+            let no_min_neg1 = riv.lo > -1 || riv.hi < -1 || liv.lo > i64::MIN as i128;
+            if nonzero && no_min_neg1 {
+                cert.proved_div_sites.insert((span.line, span.col));
+            } else if !nonzero && f.tier >= VerifyTier::Sealed {
                 diags.push(Diagnostic::err(
                     "E_DIV_ZERO_UNPROVED",
                     "prover",
                     format!("sealed function '{}' divides without proving divisor != 0", f.name),
                     *span,
                 ));
+            } else if nonzero && !no_min_neg1 && f.tier >= VerifyTier::Sealed {
+                diags.push(
+                    Diagnostic::err(
+                        "E_DIV_OVERFLOW_UNPROVED",
+                        "prover",
+                        format!("sealed function '{}' divides without ruling out INT64_MIN / -1 overflow", f.name),
+                        *span,
+                    )
+                    .with_hint("Require `b > 0`, `b < -1`, or `a > -9223372036854775807`."),
+                );
+            }
+        }
+        Expr::Bin { op: BinOp::Add | BinOp::Sub | BinOp::Mul, left, right, span } => {
+            check_expr_prove(left, f, facts, cert, fn_had_wrap, diags);
+            check_expr_prove(right, f, facts, cert, fn_had_wrap, diags);
+            let iv = facts.eval_interval_exact(expr);
+            if iv.fits_i64() {
+                cert.no_wrap_sites.insert((span.line, span.col));
+            } else {
+                *fn_had_wrap = true;
+                if f.tier >= VerifyTier::Sealed && !f.overflow_wrap {
+                    diags.push(
+                        Diagnostic::err(
+                            "E_OVERFLOW_UNPROVED",
+                            "prover",
+                            format!(
+                                "sealed function '{}' may overflow i64 (computed range [{}, {}])",
+                                f.name, iv.lo, iv.hi
+                            ),
+                            *span,
+                        )
+                        .with_hint("Bound inputs with `requires { ... }` or opt into explicit two's-complement `@overflow(wrap)`."),
+                    );
+                }
             }
         }
         Expr::Bin { left, right, .. } => {
-            check_expr_prove(left, f, facts, cert, diags);
-            check_expr_prove(right, f, facts, cert, diags);
+            check_expr_prove(left, f, facts, cert, fn_had_wrap, diags);
+            check_expr_prove(right, f, facts, cert, fn_had_wrap, diags);
         }
         Expr::If { cond, then_blk, else_blk, .. } => {
-            check_expr_prove(cond, f, facts, cert, diags);
+            check_expr_prove(cond, f, facts, cert, fn_had_wrap, diags);
             let mut tf = facts.clone();
             tf.assume_expr(cond);
-            let _ = check_block_prove(then_blk, f, &mut tf, cert, diags);
+            let _ = check_block_prove(then_blk, f, &mut tf, cert, fn_had_wrap, diags);
             let mut ef = facts.clone();
             if let Some(eb) = else_blk {
-                let _ = check_block_prove(eb, f, &mut ef, cert, diags);
+                let _ = check_block_prove(eb, f, &mut ef, cert, fn_had_wrap, diags);
             }
             *facts = tf.join(&ef);
         }
-        Expr::While { cond, body, .. } => {
-            check_expr_prove(cond, f, facts, cert, diags);
+        Expr::While { cond, decreases, body, span } => {
+            // P0 fix (`exp1`): total functions MUST prove loop termination!
+            if f.is_total && !verify_loop_terminates(cond, body, decreases.as_deref(), f.overflow_wrap) {
+                diags.push(
+                    Diagnostic::err(
+                        "E_NON_DECREASING_LOOP",
+                        "prover",
+                        format!("total function '{}' contains a loop without a proved termination measure", f.name),
+                        *span,
+                    )
+                    .with_hint("Use a strictly increasing counter bounded by an unchanged limit, or add `decreases { expr }`."),
+                );
+            }
+            check_expr_prove(cond, f, facts, cert, fn_had_wrap, diags);
+
+            // Recursively gather ALL variables mutated anywhere inside the loop body.
+            let mut mutated = HashSet::new();
+            collect_assigned_vars(body, &mut mutated);
+
+            // Build inductive loop-invariant candidates (base case holds on entry):
+            // 1. Monotonic non-negative counter `i = i + k` (k > 0) -> candidate `[0, i64::MAX]`
+            // 2. Bitmask reduction `x = expr & m` (0 <= m <= i64::MAX) -> candidate `[0, m]`
+            // 3. Modulo reduction `x = expr % k` (k > 0) -> candidate `[0, k-1]` (if `expr` stays in `[0, i64::MAX]`)
+            enum InvKind<'a> {
+                Counter(&'a Expr),
+                BitMask,
+                ModLhs(&'a Expr),
+            }
+            let mut cands: HashMap<String, (Interval, InvKind<'_>)> = HashMap::new();
+            for v in &mutated {
+                let init_iv = facts.get_interval(v);
+                let Some(rhs) = sole_top_level_assign(body, v) else {
+                    continue;
+                };
+                if init_iv.lo >= 0 && body_strictly_increments_by(body, v).is_some() {
+                    cands.insert(v.clone(), (Interval::NON_NEG, InvKind::Counter(rhs)));
+                } else if let Expr::Bin { op: BinOp::BitAnd, right, .. } = rhs {
+                    if let Expr::Int(m, _) = right.as_ref() {
+                        if *m >= 0 && *m <= i64::MAX as i128 && init_iv.lo >= 0 && init_iv.hi <= *m {
+                            cands.insert(v.clone(), (Interval { lo: 0, hi: *m }, InvKind::BitMask));
+                        }
+                    }
+                } else if let Expr::Bin { op: BinOp::Mod, left, right, .. } = rhs {
+                    if let Expr::Int(k, _) = right.as_ref() {
+                        if *k > 0 && init_iv.lo >= 0 && init_iv.hi <= *k - 1 {
+                            cands.insert(v.clone(), (Interval { lo: 0, hi: *k - 1 }, InvKind::ModLhs(left.as_ref())));
+                        }
+                    }
+                }
+            }
+
+            // Greatest-fixpoint check: drop any candidate whose inductive step does not verify!
+            loop {
+                let mut trial = facts.clone();
+                for v in &mutated {
+                    trial.invalidate_var(v);
+                }
+                for (v, (iv, _)) in &cands {
+                    trial.intervals.insert(v.clone(), *iv);
+                }
+                trial.assume_expr(cond);
+                let mut drop_vars = Vec::new();
+                for (v, (_, kind)) in &cands {
+                    let ok = match kind {
+                        InvKind::BitMask => true,
+                        InvKind::Counter(rhs) => {
+                            let step_iv = trial.eval_interval_exact(rhs);
+                            step_iv.lo >= 0 && step_iv.fits_i64()
+                        }
+                        InvKind::ModLhs(lhs) => {
+                            let lhs_iv = trial.eval_interval_exact(lhs);
+                            lhs_iv.lo >= 0 && lhs_iv.fits_i64()
+                        }
+                    };
+                    if !ok {
+                        drop_vars.push(v.clone());
+                    }
+                }
+                if drop_vars.is_empty() {
+                    break;
+                }
+                for v in drop_vars {
+                    cands.remove(&v);
+                }
+            }
+
             let mut bf = facts.clone();
+            for v in &mutated {
+                bf.invalidate_var(v);
+            }
+            for (v, (iv, _)) in &cands {
+                bf.intervals.insert(v.clone(), *iv);
+            }
             bf.assume_expr(cond);
-            let _ = check_block_prove(body, f, &mut bf, cert, diags);
+            let _ = check_block_prove(body, f, &mut bf, cert, fn_had_wrap, diags);
+            for v in &mutated {
+                facts.invalidate_var(v);
+                if let Some((iv, _)) = cands.get(v) {
+                    facts.intervals.insert(v.clone(), *iv);
+                }
+            }
         }
         Expr::Call { args, .. } => {
             for a in args {
-                check_expr_prove(&a.expr, f, facts, cert, diags);
+                check_expr_prove(&a.expr, f, facts, cert, fn_had_wrap, diags);
             }
         }
         Expr::MethodCall { receiver, args, .. } => {
-            check_expr_prove(receiver, f, facts, cert, diags);
+            check_expr_prove(receiver, f, facts, cert, fn_had_wrap, diags);
             for a in args {
-                check_expr_prove(&a.expr, f, facts, cert, diags);
+                check_expr_prove(&a.expr, f, facts, cert, fn_had_wrap, diags);
             }
         }
         Expr::Block(b, _) => {
-            let _ = check_block_prove(b, f, facts, cert, diags);
+            let _ = check_block_prove(b, f, facts, cert, fn_had_wrap, diags);
         }
         Expr::Try { body, catch_body, .. } => {
-            let _ = check_block_prove(body, f, facts, cert, diags);
+            let _ = check_block_prove(body, f, facts, cert, fn_had_wrap, diags);
             if let Some(cb) = catch_body {
-                let _ = check_block_prove(cb, f, facts, cert, diags);
+                let _ = check_block_prove(cb, f, facts, cert, fn_had_wrap, diags);
             }
         }
         Expr::ArrayLit(es, _) => {
             for e in es {
-                check_expr_prove(e, f, facts, cert, diags);
+                check_expr_prove(e, f, facts, cert, fn_had_wrap, diags);
             }
         }
         Expr::Un { expr: e, .. } | Expr::Move(e, _) | Expr::View(e, _) | Expr::Len { obj: e, .. } | Expr::Field { obj: e, .. } => {
-            check_expr_prove(e, f, facts, cert, diags);
+            check_expr_prove(e, f, facts, cert, fn_had_wrap, diags);
         }
         _ => {}
     }

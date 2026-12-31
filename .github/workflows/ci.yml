@@ -22,14 +22,22 @@ jobs:
           rm -rf .miter-cache
           ./target/miterc check examples/safe_vec.mtr --cache-dir .miter-cache
           ./target/miterc check examples/safe_vec.mtr --cache-dir .miter-cache | grep -q "cache HIT"
-          ./target/miterc audit examples/safe_vec.mtr
+          ./target/miterc audit examples/safe_vec.mtr | grep -q '"schema": "miter.assurance.v2"'
           ./target/miterc run examples/safe_vec.mtr
           ./target/miterc check examples/effects_bill.mtr --cache-dir .miter-cache
           ./target/miterc run examples/effects_bill.mtr
+          ./target/miterc check examples/lcg_sum.mtr --cache-dir .miter-cache
+          ./target/miterc audit examples/lcg_sum.mtr | grep -q '"no_wrap_proved":true'
+          ./target/miterc audit examples/lcg_sum.mtr | grep -q '"non_neg_mod_sites": 2'
+          test "$(./target/miterc run examples/lcg_sum.mtr)" = "374732736"
+          test "$(./target/miterc run examples/lcg_sum.mtr --force-checked)" = "374732736"
 
       - name: Run proof-producing e-graph optimizer & spec mutation audit
         run: |
-          ./target/miterc opt examples/superopt_demo.mtr
+          OPT_OUT=$(./target/miterc opt examples/superopt_demo.mtr)
+          echo "$OPT_OUT"
+          echo "$OPT_OUT" | grep -q "fn unproved_wrap_refused (no_wrap_proved=false"
+          ! echo "$OPT_OUT" | awk '/fn unproved_wrap_refused/,0' | grep -q "cancel_mul_div"
           ./target/miterc spec-audit examples/superopt_demo.mtr
           ./target/miterc spec-audit examples/safe_vec.mtr
 
@@ -41,13 +49,36 @@ jobs:
           echo "rename_b: $HB"
           test "$HA" = "$HB"
 
-      - name: Run all negative soundness & security regression tests
+      - name: Run runtime division/modulo trap checks (zero UB in safe tier)
         run: |
-          for f in tests/negative/*.mtr; do
-            if ./target/miterc check "$f" --cache-dir .miter-cache >/dev/null 2>&1; then
-              echo "FAIL: unexpected pass for $f"
-              exit 1
+          printf '@tier(safe)\nfn d(a: i64, b: i64) -> i64 { a / b }\nfn main() -> i64 { d(10, 0) }\n' > /tmp/ci_div0.mtr
+          printf '@tier(safe)\nfn d(a: i64, b: i64) -> i64 { a / b }\nfn main() -> i64 { d(-9223372036854775807 - 1, -1) }\n' > /tmp/ci_divmin.mtr
+          printf '@tier(safe)\nfn m(a: i64, b: i64) -> i64 { a %% b }\nfn main() -> i64 { m(10, 0) }\n' > /tmp/ci_mod0.mtr
+          set +e
+          ./target/miterc run /tmp/ci_div0.mtr; RC1=$?
+          ./target/miterc run /tmp/ci_divmin.mtr; RC2=$?
+          ./target/miterc run /tmp/ci_mod0.mtr; RC3=$?
+          set -e
+          test "$RC1" -eq 102
+          test "$RC2" -eq 102
+          test "$RC3" -eq 103
+          rm -f /tmp/ci_div0.mtr /tmp/ci_divmin.mtr /tmp/ci_mod0.mtr
+
+      - name: Run all negative soundness, security & typechecker regression tests (exact error codes)
+        run: |
+          COUNT=0
+          while IFS=$'\t' read -r file want; do
+            [ -z "$file" ] && continue
+            COUNT=$((COUNT + 1))
+            OUT=$(./target/miterc check "tests/negative/$file" --cache-dir .miter-cache 2>&1 || true)
+            if echo "$OUT" | grep -q "error\[$want\]"; then
+              echo "PASS ($want): $file"
             else
-              echo "PASS (rejected): $f"
+              echo "FAIL (expected error[$want]): $file"
+              echo "$OUT"
+              exit 1
             fi
-          done
+          done < tests/negative/expected_codes.tsv
+          echo "Verified $COUNT negative tests with exact expected error codes."
+          test "$COUNT" -eq "$(ls tests/negative/*.mtr | wc -l)"
+

@@ -1,0 +1,10 @@
+// Regression: monotonic tier enforcement forbids @tier(sealed) calling @tier(safe)
+@tier(safe)
+pure total fn helper(x: i64) -> i64 {
+    x
+}
+
+@tier(sealed)
+pure total fn caller(x: i64) -> i64 {
+    helper(x)
+}

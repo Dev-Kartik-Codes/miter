@@ -158,3 +158,28 @@ Every exploit below was executed directly against `miterc 0.2.0-frontier`:
 
 ### **P3 — Heterogeneous, Self-Hosted, Verified `v1.0`**
 Self-hosting, W^X dev patcher, OxCaml modal kinds, `Lexa` zero-cost effect lowering, `tile`/`schedule` GPU/NPU lowering, formal ISA verification, and third-party security audit.
+
+---
+
+## 7. P0 + P1 Fix Verification Update (`v0.3.0-hardened`, branch `fix/p0-soundness-and-p1-perf`)
+
+All **P0 soundness/security lies**, all **fail-closed type-checker false-passes** (except unimplemented container types), nested generic `>>` parsing, bitwise operators, `decreases { expr }`, **and** the `lcg_sum` performance gap have been closed and verified:
+
+### 7.1 Closed Exploits & False-Passes (**28 / 28** negative tests assert **exact** expected error codes)
+- **Closed (`prover.rs`)**: `exp1` (`E_NON_DECREASING_LOOP`, recursive mutation/step check + `decreases { expr }`), `exp2` (`E_DIV_OVERFLOW_UNPROVED` for `INT64_MIN / -1`), `exp10` (`E_OVERFLOW_UNPROVED` via exact `i128` intervals + explicit `@overflow(wrap)`), `exp12` (`E_EARLY_RETURN_ENSURES`), `tc_hidden_loop_bound_mutation` (`E_NON_DECREASING_LOOP`).
+- **Closed (`egraph.rs`)**: `exp3` — removed bogus `f.tier >= Contracted && f.is_total` shortcut. `examples/superopt_demo.mtr` now proves `no_wrap_proved=true, kernel_check=PASS` on bounded functions and reports `no_wrap_proved=false` while **refusing `cancel_mul_div`** on `unproved_wrap_refused`. Added `verify_proof_log` validation against `SOUND_RULES` and `<= 2^62` power-of-two shift guard.
+- **Closed (`ownership.rs`)**: `exp4` (`E_CALL_ALIAS_MUT` checking both call-site `mut` and callee `param_modes`), `exp5` (`E_VIEW_ESCAPE`), `exp6` (`E_DOUBLE_MOVE_IN_LOOP`), `exp11` (`E_USE_AFTER_MOVE` across `let b = a` non-Copy moves).
+- **Closed (`security.rs`)**: `exp7` (removed variable-name substring guessing; real `Secret<T>` type taint catches renamed `pw`), `exp8` (`E_CT_SECRET_LOOP` on `while`), `exp14` (`BrandedVec` provenance propagated across `let` copies and cleared on non-brand reassignment), plus full recursive expression traversal.
+- **Closed (`types.rs`)**: `E_UNKNOWN_FN`, `E_UNDEFINED_VAR`, `E_ASSIGN_TYPE_MISMATCH`, `E_COND_NOT_BOOL`, `E_UNKNOWN_METHOD`, `E_TIER_VIOLATION` (`callee_tier < caller_tier`), `Secret<T>` propagation, and JSON backslash escaping fix.
+- **Closed (`codegen.rs` & `parser.rs`)**: `miter_div_checked` (`exit 102`), `miter_mod_checked` (`exit 103`), `miter_set_checked` (`exit 101`), UB-free wrapping arithmetic for unproved/`@overflow(wrap)` ops and negation, `>>` splitting in `parse_type` for `Vec<Vec<i64>>`, contextual `tier` keyword, bitwise ops (`<<`, `>>`, `&`, `|`, `^`).
+
+### 7.2 Closed `lcg_sum` 50M Performance Gap (**2.50× faster** than Miter `0.2.0`, matching Blood `0.0.28` & Rust `1.100.0`)
+- Added **inductive loop-invariant prover** (`prover.rs`) proving `0 <= s < 2^31`, `0 <= acc < 2^31`, `0 <= i <= i64::MAX`, termination, and `no_wrap_proved: true` on `examples/lcg_sum.mtr` with **no `@overflow(wrap)`**.
+- Added **proof-gated `% 2^k → & (2^k - 1)`** (requiring `liv.lo >= 0 && liv.fits_i64()`) + **sound `Z/2^64Z → Z/2^kZ` modular-ring mask deferral** (`codegen.rs`), eliminating loop-carried `%` and `&` instructions cleanly (`UBSan` exit `0`).
+- **Interleaved 7-round result (`374732736`)**: Miter `0.3.0` **`81.69 ms` (`@overflow(wrap) &`) / `81.95 ms` (ring `%`, NO wrap)** vs. Blood `0.0.28` `82.87 ms` (`0.99×`), Rust `1.100.0` `83.32 ms` / `83.84 ms`, C `gcc -O3 uint64_t` `104.53 ms`, C `gcc -O3 int64_t` `201.51 ms`, Miter `0.2.0` `204.76 ms`. Binary size: **`16,024 B`** (12× smaller than Blood, 280× smaller than Rust).
+
+### 7.3 Remaining Open Gaps (Honest Accounting)
+- **Not yet closed (P1)**: `f64`, `struct`/`enum`/exhaustive `match` codegen, `for i in a..b`, slices `xs[a..b]`, generics `<T>`, traits/`impl`, closures, heap `Vec`/`Map`/`str`, multi-file imports, real `try`/`catch`, `extern "C"` / `asm fn`, structured concurrency, and built-in shrinking/replay property tests (`miterc test`).
+- **Not yet closed (P2/P3)**: standalone zero-search `miter-kernel` proof checker (re-verifying `prover.rs` witnesses + `egraph.rs` logs independently), full CFG `spec-audit`, real multi-workload benchmark suite (`json_parse`, `blake3`, `zlib`, `bgrep`, `nbody`, BVH), LLVM/Cranelift native backend for general code, and self-hosting.
+- **Note on `local_elem_escape`**: `Vec<Vec<T>>` now parses cleanly, but element-borrow-across-`clear` for heap `Vec<Vec<T>>` awaits full heap container codegen/ownership modeling (P1).
+

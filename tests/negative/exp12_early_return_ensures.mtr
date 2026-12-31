@@ -1,0 +1,11 @@
+// Regression for exp12: early return violating `ensures` MUST FAIL
+@tier(contracted)
+total fn bad_early(x: i64) -> i64
+    requires { x >= 0 && x <= 1000 }
+    ensures { result >= 0 }
+{
+    if x == 0 {
+        return -999
+    }
+    x + 100
+}

@@ -19,7 +19,7 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 fn usage() {
-    eprintln!("miterc 0.2.0-frontier — Miter reference compiler, verifier & superoptimizer");
+    eprintln!("miterc 0.3.0-hardened — Miter reference compiler, verifier & superoptimizer");
     eprintln!("Usage:");
     eprintln!("  miterc check      <file.mtr> [--format json] [--cache-dir DIR]");
     eprintln!("  miterc prove      <file.mtr> [--format json] [--cache-dir DIR]");
@@ -97,7 +97,8 @@ fn main() -> ExitCode {
     };
 
     if cmd == "opt" {
-        print!("{}", egraph::optimize_report(&prog));
+        let (cert, _) = prover::prove_program(&prog);
+        print!("{}", egraph::optimize_report(&prog, &cert));
         return ExitCode::SUCCESS;
     }
     if cmd == "semhash" {
@@ -158,12 +159,13 @@ fn main() -> ExitCode {
     }
 
     let summary = format!(
-        "{} fn(s), bounds checks elided {}/{}, ensures proved {}, div proved {}",
+        "{} fn(s), bounds elided {}/{}, ensures proved {}, div proved {}, no_wrap sites {}",
         prog.funcs.len(),
         cert.elided_bounds_checks.len(),
         cert.total_index_sites,
         cert.proved_ensures,
-        cert.proved_div_sites
+        cert.proved_div_sites.len(),
+        cert.no_wrap_sites.len()
     );
 
     match cmd {
@@ -171,14 +173,15 @@ fn main() -> ExitCode {
             cache::store(&cache_dir, &key, &format!("OK:{}", summary));
             if json_mode {
                 println!(
-                    "{{\"status\":\"ok\",\"file\":\"{}\",\"query_key\":\"{}\",\"elapsed_us\":{},\"elided_bounds\":{},\"total_index_sites\":{},\"proved_ensures\":{},\"proved_div_sites\":{}}}",
+                    "{{\"status\":\"ok\",\"file\":\"{}\",\"query_key\":\"{}\",\"elapsed_us\":{},\"elided_bounds\":{},\"total_index_sites\":{},\"proved_ensures\":{},\"proved_div_sites\":{},\"no_wrap_sites\":{}}}",
                     types::escape_json(file),
                     key,
                     elapsed_us,
                     cert.elided_bounds_checks.len(),
                     cert.total_index_sites,
                     cert.proved_ensures,
-                    cert.proved_div_sites
+                    cert.proved_div_sites.len(),
+                    cert.no_wrap_sites.len()
                 );
             } else {
                 println!("[ok {}] {} ({} µs) — {}", &key[..12], file, elapsed_us, summary);

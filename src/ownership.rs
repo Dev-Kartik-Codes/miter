@@ -3,26 +3,19 @@ use crate::lexer::Span;
 use crate::types::Diagnostic;
 use std::collections::{HashMap, HashSet};
 
-/// Origin-flow summary for a function parameter or return value.
-/// Closes Blood's `docs/features/count-holes/store.blood` soundness bugs:
-/// - Tracks which parameter indices are stored into a `mut` sink (requires `move` ownership!)
-/// - Tracks live view origins across locals (forbids mutating/reassigning a lender while a view is used!)
-/// - Tracks moved bindings (forbids use-after-move!)
 #[derive(Debug, Clone)]
 pub struct OwnershipSummary {
-    /// Parameter indices that escape into a mutable container (sink parameter).
-    /// Callers MUST pass an owned value (`move` or freshly constructed), never a borrowed local!
     pub sink_args: HashSet<usize>,
+    pub param_modes: Vec<ParamMode>,
 }
 
 #[derive(Debug, Clone)]
 struct BindingState {
     mode: ParamMode,
     is_copy: bool,
+    is_local: bool,
     moved: bool,
-    /// Places this binding borrows from (non-empty for views / slices of another variable).
     origins: HashSet<String>,
-    /// True if ownership of this non-Copy value was moved into a container.
     stored_into_sink: bool,
 }
 
@@ -30,13 +23,12 @@ pub fn check_ownership(prog: &Program) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let mut summaries: HashMap<String, OwnershipSummary> = HashMap::new();
 
-    // Pass 1: Infer interprocedural sink summaries (fixed-point 1 pass for direct functions)
     for f in &prog.funcs {
         let sink_args = infer_sink_params(f);
-        summaries.insert(f.name.clone(), OwnershipSummary { sink_args });
+        let param_modes = f.params.iter().map(|p| p.mode).collect();
+        summaries.insert(f.name.clone(), OwnershipSummary { sink_args, param_modes });
     }
 
-    // Pass 2: Check every function body with strict origin-flow ownership rules
     for f in &prog.funcs {
         let mut state: HashMap<String, BindingState> = HashMap::new();
         for p in &f.params {
@@ -45,21 +37,20 @@ pub fn check_ownership(prog: &Program) -> Vec<Diagnostic> {
                 BindingState {
                     mode: p.mode,
                     is_copy: p.ty.is_copy(),
+                    is_local: false,
                     moved: false,
                     origins: HashSet::new(),
                     stored_into_sink: false,
                 },
             );
         }
-        // Track last-use of view holders (simplified lexical + forward invalidation)
-        let mut active_loans: HashMap<String, Vec<String>> = HashMap::new(); // lender -> [view_holders]
-        check_block_own(&f.body, &f.name, &summaries, &mut state, &mut active_loans, &mut diags);
+        let mut active_loans: HashMap<String, Vec<String>> = HashMap::new();
+        check_block_own(&f.body, &f.name, &summaries, &mut state, &mut active_loans, false, &mut HashSet::new(), &mut diags);
     }
 
     diags
 }
 
-/// Detect parameters stored directly into a `mut` parameter container (e.g. `out.push(a)`).
 fn infer_sink_params(f: &FnDecl) -> HashSet<usize> {
     let mut sinks = HashSet::new();
     let mut_params: HashSet<&str> = f
@@ -138,27 +129,51 @@ fn infer_sink_params(f: &FnDecl) -> HashSet<usize> {
     sinks
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_block_own(
     blk: &Block,
     fn_name: &str,
     summaries: &HashMap<String, OwnershipSummary>,
     state: &mut HashMap<String, BindingState>,
     active_loans: &mut HashMap<String, Vec<String>>,
+    in_loop: bool,
+    outer_bindings: &mut HashSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for (idx, stmt) in blk.stmts.iter().enumerate() {
-        // Compute which view holders are STILL used after this statement (NLL / Polonius-like last-use!)
         let used_later = collect_used_vars_after(&blk.stmts[idx + 1..], blk.tail.as_deref());
-        // Expire loans whose holders are never used again
         for holders in active_loans.values_mut() {
             holders.retain(|h| used_later.contains(h));
         }
         active_loans.retain(|_, v| !v.is_empty());
 
         match stmt {
-            Stmt::Let { name, value, .. } => {
-                let origins = check_expr_own(value, fn_name, summaries, state, active_loans, diags);
-                let is_copy = is_obviously_copy(value);
+            Stmt::Let { name, value, span, .. } => {
+                let mut origins = check_expr_own(value, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+                let is_copy = is_obviously_copy(value, state);
+
+                // P0 fix (`exp11`): `let b = a` on a non-Copy owned value MOVES `a` to `b`!
+                if let Expr::Var(src_name, _) = value {
+                    if let Some(src_st) = state.get_mut(src_name) {
+                        if !src_st.is_copy {
+                            if src_st.mode == ParamMode::Read || src_st.mode == ParamMode::View {
+                                // Borrowing alias inherits origin
+                                origins.insert(src_name.clone());
+                            } else if !src_st.moved {
+                                if in_loop && outer_bindings.contains(src_name) {
+                                    diags.push(Diagnostic::err(
+                                        "E_DOUBLE_MOVE_IN_LOOP",
+                                        "ownership",
+                                        format!("cannot move outer variable '{}' inside loop", src_name),
+                                        *span,
+                                    ));
+                                }
+                                src_st.moved = true;
+                            }
+                        }
+                    }
+                }
+
                 if !origins.is_empty() {
                     for orig in &origins {
                         active_loans.entry(orig.clone()).or_default().push(name.clone());
@@ -169,6 +184,7 @@ fn check_block_own(
                     BindingState {
                         mode: ParamMode::Move,
                         is_copy,
+                        is_local: true,
                         moved: false,
                         origins,
                         stored_into_sink: false,
@@ -176,7 +192,7 @@ fn check_block_own(
                 );
             }
             Stmt::Assign { target, value, span } => {
-                let _ = check_expr_own(value, fn_name, summaries, state, active_loans, diags);
+                let _ = check_expr_own(value, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
                 match target {
                     AssignTarget::Var(v) => {
                         if let Some(holders) = active_loans.get(v) {
@@ -207,7 +223,7 @@ fn check_block_own(
                             }
                         }
                     }
-                    AssignTarget::Field(v, _fld) => {
+                    AssignTarget::Field(v, _) => {
                         if let Some(st) = state.get(v) {
                             if st.moved {
                                 diags.push(Diagnostic::err(
@@ -228,7 +244,7 @@ fn check_block_own(
                         }
                     }
                     AssignTarget::Index(v, idx_e) => {
-                        let _ = check_expr_own(idx_e, fn_name, summaries, state, active_loans, diags);
+                        let _ = check_expr_own(idx_e, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
                         if let Some(holders) = active_loans.get(v) {
                             diags.push(Diagnostic::err(
                                 "E_LIVE_VIEW_MUTATE",
@@ -240,29 +256,61 @@ fn check_block_own(
                     }
                 }
             }
-            Stmt::Return { value: Some(v), .. } => {
-                let _ = check_expr_own(v, fn_name, summaries, state, active_loans, diags);
+            Stmt::Return { value: Some(v), span } => {
+                let origins = check_expr_own(v, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+                check_view_escape(&origins, state, *span, diags);
             }
             Stmt::Return { value: None, .. } | Stmt::Fail { .. } => {}
             Stmt::Provide { body, .. } => {
-                check_block_own(body, fn_name, summaries, state, active_loans, diags);
+                check_block_own(body, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             }
             Stmt::Expr { expr, .. } => {
-                let _ = check_expr_own(expr, fn_name, summaries, state, active_loans, diags);
+                let _ = check_expr_own(expr, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             }
         }
     }
     if let Some(tail) = &blk.tail {
-        let _ = check_expr_own(tail, fn_name, summaries, state, active_loans, diags);
+        let origins = check_expr_own(tail, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+        // Tail expression is returned from function when at top level (if not inside loop/inner)
+        if !in_loop {
+            check_view_escape(&origins, state, tail.span(), diags);
+        }
     }
 }
 
+/// P0 fix (`exp5`): forbid returning a view that borrows from a local variable!
+fn check_view_escape(
+    origins: &HashSet<String>,
+    state: &HashMap<String, BindingState>,
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for orig in origins {
+        if let Some(st) = state.get(orig) {
+            if st.is_local {
+                diags.push(
+                    Diagnostic::err(
+                        "E_VIEW_ESCAPE",
+                        "ownership",
+                        format!("cannot return view borrowing from local variable '{}' (dangling pointer!)", orig),
+                        span,
+                    )
+                    .with_hint(format!("Return an owned value instead (move {} or .clone()).", orig)),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_expr_own(
     expr: &Expr,
     fn_name: &str,
     summaries: &HashMap<String, OwnershipSummary>,
     state: &mut HashMap<String, BindingState>,
     active_loans: &mut HashMap<String, Vec<String>>,
+    in_loop: bool,
+    outer_bindings: &mut HashSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) -> HashSet<String> {
     match expr {
@@ -272,10 +320,7 @@ fn check_expr_own(
                     diags.push(Diagnostic::err(
                         "E_USE_AFTER_MOVE",
                         "ownership",
-                        format!(
-                            "use of '{}' after ownership moved/stored into a sink (closes Blood count-holes bug)",
-                            name
-                        ),
+                        format!("use of '{}' after ownership moved/stored into a sink", name),
                         *span,
                     ));
                 }
@@ -303,6 +348,14 @@ fn check_expr_own(
                             *span,
                         ));
                     } else if !st.is_copy {
+                        if in_loop && outer_bindings.contains(name) {
+                            diags.push(Diagnostic::err(
+                                "E_DOUBLE_MOVE_IN_LOOP",
+                                "ownership",
+                                format!("cannot move outer variable '{}' inside a loop (would double-move!)", name),
+                                *span,
+                            ));
+                        }
                         st.moved = true;
                     }
                 }
@@ -317,15 +370,14 @@ fn check_expr_own(
             origins
         }
         Expr::Index { obj, idx, .. } => {
-            let _ = check_expr_own(idx, fn_name, summaries, state, active_loans, diags);
-            let mut origins = check_expr_own(obj, fn_name, summaries, state, active_loans, diags);
+            let _ = check_expr_own(idx, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            let mut origins = check_expr_own(obj, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             if let Expr::Var(name, _) = obj.as_ref() {
                 origins.insert(name.clone());
             }
             origins
         }
         Expr::MethodCall { receiver, method, args, span } => {
-            // 1. Check receiver mutation vs active loans
             if let Expr::Var(rv, _) = receiver.as_ref() {
                 let mutates = method == "push" || method == "clear" || method == "insert";
                 if mutates {
@@ -334,10 +386,7 @@ fn check_expr_own(
                             diags.push(Diagnostic::err(
                                 "E_USE_AFTER_MOVE",
                                 "ownership",
-                                format!(
-                                    "cannot call mutating '{}' on '{}' after ownership was moved into a container",
-                                    method, rv
-                                ),
+                                format!("cannot call mutating '{}' on '{}' after ownership was moved", method, rv),
                                 *span,
                             ));
                         }
@@ -360,70 +409,97 @@ fn check_expr_own(
                     }
                 }
             }
-
-            // 2. If calling a sinking method (`push`/`insert`), enforce ownership transfer!
             if method == "push" || method == "insert" {
                 for a in args {
-                    consume_into_sink(&a.expr, method, fn_name, state, diags, *span);
+                    consume_into_sink(&a.expr, method, fn_name, state, in_loop, outer_bindings, diags, *span);
                 }
             } else {
                 for a in args {
-                    let _ = check_expr_own(&a.expr, fn_name, summaries, state, active_loans, diags);
+                    let _ = check_expr_own(&a.expr, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
                 }
             }
-
-            // 3. `concat` returns owned value; `clone` returns owned value
             HashSet::new()
         }
         Expr::Call { callee, args, span } => {
-            // `split(base, sep)` returns views borrowing from `base`!
+            // P0 fix (`exp4`): forbid passing the same variable twice when any arg is `mut`!
+            let param_modes = summaries.get(callee).map(|s| &s.param_modes);
+            let mut seen_all: HashSet<String> = HashSet::new();
+            let mut seen_mut: HashSet<String> = HashSet::new();
+            for (idx, a) in args.iter().enumerate() {
+                let inner = match &a.expr {
+                    Expr::Move(m, _) | Expr::View(m, _) => m.as_ref(),
+                    other => other,
+                };
+                let is_mut = a.mode == Some(ParamMode::Mut)
+                    || param_modes.and_then(|pm| pm.get(idx)).copied() == Some(ParamMode::Mut);
+                if let Expr::Var(v, _) = inner {
+                    if is_mut {
+                        if seen_all.contains(v) {
+                            diags.push(Diagnostic::err(
+                                "E_CALL_ALIAS_MUT",
+                                "ownership",
+                                format!("aliased mutable argument '{}' passed more than once to '{}'", v, callee),
+                                *span,
+                            ));
+                        }
+                        seen_mut.insert(v.clone());
+                    } else if seen_mut.contains(v) {
+                        diags.push(Diagnostic::err(
+                            "E_CALL_ALIAS_MUT",
+                            "ownership",
+                            format!("argument '{}' aliased with `mut` argument in call to '{}'", v, callee),
+                            *span,
+                        ));
+                    }
+                    seen_all.insert(v.clone());
+                }
+            }
+
             if callee == "split" || callee == "std.text.split" {
                 let mut origins = HashSet::new();
                 if let Some(first) = args.first() {
                     if let Expr::Var(base, _) = &first.expr {
                         origins.insert(base.clone());
                     }
-                    let _ = check_expr_own(&first.expr, fn_name, summaries, state, active_loans, diags);
+                    let _ = check_expr_own(&first.expr, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
                 }
                 return origins;
             }
 
-            // Enforce interprocedural sink summaries!
             let sink_set = summaries.get(callee).map(|s| &s.sink_args);
             for (idx, a) in args.iter().enumerate() {
                 if sink_set.map(|s| s.contains(&idx)).unwrap_or(false) {
-                    consume_into_sink(&a.expr, callee, fn_name, state, diags, *span);
+                    consume_into_sink(&a.expr, callee, fn_name, state, in_loop, outer_bindings, diags, *span);
                 } else {
-                    let _ = check_expr_own(&a.expr, fn_name, summaries, state, active_loans, diags);
+                    let _ = check_expr_own(&a.expr, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
                 }
             }
             HashSet::new()
         }
         Expr::Bin { left, right, .. } => {
-            let _ = check_expr_own(left, fn_name, summaries, state, active_loans, diags);
-            let _ = check_expr_own(right, fn_name, summaries, state, active_loans, diags);
+            let _ = check_expr_own(left, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            let _ = check_expr_own(right, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             HashSet::new()
         }
         Expr::Un { expr: e, .. } | Expr::Len { obj: e, .. } | Expr::Field { obj: e, .. } => {
-            check_expr_own(e, fn_name, summaries, state, active_loans, diags)
+            check_expr_own(e, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags)
         }
         Expr::ArrayLit(elems, _) => {
             for e in elems {
-                let _ = check_expr_own(e, fn_name, summaries, state, active_loans, diags);
+                let _ = check_expr_own(e, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             }
             HashSet::new()
         }
         Expr::If { cond, then_blk, else_blk, .. } => {
-            let _ = check_expr_own(cond, fn_name, summaries, state, active_loans, diags);
+            let _ = check_expr_own(cond, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             let mut s1 = state.clone();
             let mut l1 = active_loans.clone();
-            check_block_own(then_blk, fn_name, summaries, &mut s1, &mut l1, diags);
+            check_block_own(then_blk, fn_name, summaries, &mut s1, &mut l1, in_loop, outer_bindings, diags);
             let mut s2 = state.clone();
             let mut l2 = active_loans.clone();
             if let Some(eb) = else_blk {
-                check_block_own(eb, fn_name, summaries, &mut s2, &mut l2, diags);
+                check_block_own(eb, fn_name, summaries, &mut s2, &mut l2, in_loop, outer_bindings, diags);
             }
-            // Conservative join: if moved in either branch, mark moved
             for (k, v) in state.iter_mut() {
                 if s1.get(k).map(|x| x.moved).unwrap_or(false)
                     || s2.get(k).map(|x| x.moved).unwrap_or(false)
@@ -434,39 +510,47 @@ fn check_expr_own(
             HashSet::new()
         }
         Expr::While { cond, body, .. } => {
-            let _ = check_expr_own(cond, fn_name, summaries, state, active_loans, diags);
-            check_block_own(body, fn_name, summaries, state, active_loans, diags);
+            let _ = check_expr_own(cond, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            // P0 fix (`exp6`): snapshot outer bindings before entering loop body!
+            let mut loop_outers = outer_bindings.clone();
+            for k in state.keys() {
+                loop_outers.insert(k.clone());
+            }
+            check_block_own(body, fn_name, summaries, state, active_loans, true, &mut loop_outers, diags);
             HashSet::new()
         }
         Expr::Match { scrutinee, arms, .. } => {
-            let _ = check_expr_own(scrutinee, fn_name, summaries, state, active_loans, diags);
+            let _ = check_expr_own(scrutinee, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             for arm in arms {
                 let mut s = state.clone();
                 let mut l = active_loans.clone();
-                let _ = check_expr_own(&arm.body, fn_name, summaries, &mut s, &mut l, diags);
+                let _ = check_expr_own(&arm.body, fn_name, summaries, &mut s, &mut l, in_loop, outer_bindings, diags);
             }
             HashSet::new()
         }
         Expr::Try { body, catch_body, .. } => {
-            check_block_own(body, fn_name, summaries, state, active_loans, diags);
+            check_block_own(body, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             if let Some(cb) = catch_body {
-                check_block_own(cb, fn_name, summaries, state, active_loans, diags);
+                check_block_own(cb, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             }
             HashSet::new()
         }
         Expr::Block(b, _) => {
-            check_block_own(b, fn_name, summaries, state, active_loans, diags);
+            check_block_own(b, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             HashSet::new()
         }
         Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => HashSet::new(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consume_into_sink(
     arg: &Expr,
     sink_name: &str,
     fn_name: &str,
     state: &mut HashMap<String, BindingState>,
+    in_loop: bool,
+    outer_bindings: &HashSet<String>,
     diags: &mut Vec<Diagnostic>,
     span: Span,
 ) {
@@ -485,15 +569,12 @@ fn consume_into_sink(
                         "E_STORE_BORROWED_IN_SINK",
                         "ownership",
                         format!(
-                            "cannot store borrowed parameter '{}' into sink '{}' in '{}' (closes Blood count-holes store.blood bug)",
+                            "cannot store borrowed parameter '{}' into sink '{}' in '{}'",
                             vn, sink_name, fn_name
                         ),
                         span,
                     )
-                    .with_hint(format!(
-                        "Change parameter '{}' to `move {}` or pass `{}.clone()`.",
-                        vn, vn, vn
-                    )),
+                    .with_hint(format!("Change parameter '{}' to `move {}` or pass `{}.clone()`.", vn, vn, vn)),
                 );
             } else if st.moved {
                 diags.push(Diagnostic::err(
@@ -503,6 +584,14 @@ fn consume_into_sink(
                     span,
                 ));
             } else {
+                if in_loop && outer_bindings.contains(vn) {
+                    diags.push(Diagnostic::err(
+                        "E_DOUBLE_MOVE_IN_LOOP",
+                        "ownership",
+                        format!("cannot move outer non-Copy variable '{}' into sink '{}' inside a loop", vn, sink_name),
+                        span,
+                    ));
+                }
                 st.moved = true;
                 st.stored_into_sink = true;
             }
@@ -510,8 +599,13 @@ fn consume_into_sink(
     }
 }
 
-fn is_obviously_copy(expr: &Expr) -> bool {
-    matches!(expr, Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Len { .. } | Expr::Bin { .. } | Expr::Un { .. })
+fn is_obviously_copy(expr: &Expr, state: &HashMap<String, BindingState>) -> bool {
+    match expr {
+        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Len { .. } | Expr::Bin { .. } | Expr::Un { .. } => true,
+        Expr::Var(n, _) => state.get(n).map(|s| s.is_copy).unwrap_or(false),
+        Expr::Index { .. } => false,
+        _ => false,
+    }
 }
 
 fn collect_used_vars_after(stmts: &[Stmt], tail: Option<&Expr>) -> HashSet<String> {

@@ -1,0 +1,8 @@
+// Regression for exp1: total fn with non-decreasing loop MUST FAIL
+total fn spin(n: i64) -> i64 {
+    let mut i = 0
+    while i >= 0 {
+        i = i + 1
+    }
+    i
+}

@@ -1,0 +1,6 @@
+// Regression for exp11: using non-Copy binding after `let b = a` move MUST FAIL
+fn let_move(mut out: Vec<Vec<i64>>, move a: Vec<i64>) -> i64 {
+    let b = a
+    out.push(move a)
+    b.len
+}

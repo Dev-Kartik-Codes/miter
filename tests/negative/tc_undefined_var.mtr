@@ -1,0 +1,4 @@
+// Regression: fail-closed typechecker rejects undefined variables
+fn f() -> i64 {
+    ghost_var_does_not_exist
+}

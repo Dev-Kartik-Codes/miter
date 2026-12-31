@@ -1,0 +1,12 @@
+// Regression: mutating loop bound inside nested `if` MUST fail termination proof
+total fn hidden_mut(n_in: i64) -> i64 {
+    let mut i = 0
+    let mut n = n_in
+    while i < n {
+        if i == 0 {
+            n = n + 10
+        }
+        i = i + 1
+    }
+    i
+}

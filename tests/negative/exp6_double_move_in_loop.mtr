@@ -1,0 +1,9 @@
+// Regression for exp6: moving outer non-Copy variable inside loop MUST FAIL
+fn push_twice(mut out: Vec<Vec<i64>>, move a: Vec<i64>, n: i64) -> i64 {
+    let mut i = 0
+    while i < n {
+        out.push(move a)
+        i = i + 1
+    }
+    out.len
+}

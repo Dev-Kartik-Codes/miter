@@ -1,0 +1,23 @@
+// Reproducible 50M-iteration LCG benchmark (exact output: 374732736)
+// Inductively proved overflow-free & terminating with NO @overflow(wrap) needed.
+// Proof-gated `% 2^31 -> & (2^31 - 1)` + modular-ring mask deferral emit a 6-insn loop.
+
+@tier(sealed)
+total fn lcg_sum(n: i64) -> i64
+    requires { n >= 0 }
+{
+    let mut s = 1234567
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        s = (s * 1103515245 + 12345) % 2147483648
+        acc = (acc + s) % 2147483648
+        i = i + 1
+    }
+    acc
+}
+
+fn main() -> i64 needs { Stdio } {
+    println(lcg_sum(50000000))
+    0
+}

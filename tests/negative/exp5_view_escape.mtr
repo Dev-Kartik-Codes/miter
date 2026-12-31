@@ -1,0 +1,5 @@
+// Regression for exp5: returning a view borrowing a local variable MUST FAIL
+fn escape_local() -> [i64] {
+    let local_arr = [1, 2, 3]
+    view local_arr
+}
