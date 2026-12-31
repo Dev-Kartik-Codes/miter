@@ -1,0 +1,8 @@
+// Negative Test 1: Blood count-holes/store.blood — push_then_change
+// Pushing a local non-Copy Vec into `out` moves ownership into `out`; mutating `a` afterward MUST FAIL.
+fn push_then_change(mut out: Vec<i64>) -> i64 {
+    let mut a = [1, 2, 3]
+    out.push(a)
+    a.push(4)
+    a.len
+}

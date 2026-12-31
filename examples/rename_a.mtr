@@ -1,0 +1,10 @@
+@tier(sealed)
+total fn compute_score(xs: [i64]) -> i64 {
+    let mut acc = 0
+    let mut i = 0
+    while i < xs.len {
+        acc = acc + xs[i]
+        i = i + 1
+    }
+    acc
+}

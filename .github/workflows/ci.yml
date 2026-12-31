@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build miterc (release, zero warnings)
+        run: |
+          mkdir -p target
+          rustc -O -D warnings --edition=2021 src/main.rs -o target/miterc
+
+      - name: Run positive examples & cache verification
+        run: |
+          rm -rf .miter-cache
+          ./target/miterc check examples/safe_vec.mtr --cache-dir .miter-cache
+          ./target/miterc check examples/safe_vec.mtr --cache-dir .miter-cache | grep -q "cache HIT"
+          ./target/miterc audit examples/safe_vec.mtr
+          ./target/miterc run examples/safe_vec.mtr
+          ./target/miterc check examples/effects_bill.mtr --cache-dir .miter-cache
+          ./target/miterc run examples/effects_bill.mtr
+
+      - name: Run proof-producing e-graph optimizer & spec mutation audit
+        run: |
+          ./target/miterc opt examples/superopt_demo.mtr
+          ./target/miterc spec-audit examples/superopt_demo.mtr
+          ./target/miterc spec-audit examples/safe_vec.mtr
+
+      - name: Verify alpha-equivalent semantic AST hash
+        run: |
+          HA=$(./target/miterc semhash examples/rename_a.mtr)
+          HB=$(./target/miterc semhash examples/rename_b.mtr)
+          echo "rename_a: $HA"
+          echo "rename_b: $HB"
+          test "$HA" = "$HB"
+
+      - name: Run all negative soundness & security regression tests
+        run: |
+          for f in tests/negative/*.mtr; do
+            if ./target/miterc check "$f" --cache-dir .miter-cache >/dev/null 2>&1; then
+              echo "FAIL: unexpected pass for $f"
+              exit 1
+            else
+              echo "PASS (rejected): $f"
+            fi
+          done

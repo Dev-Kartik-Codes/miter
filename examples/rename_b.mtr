@@ -1,0 +1,10 @@
+@tier(sealed)
+total fn compute_score(values: [i64]) -> i64 {
+    let mut running_total = 0
+    let mut cursor = 0
+    while cursor < values.len {
+        running_total = running_total + values[cursor]
+        cursor = cursor + 1
+    }
+    running_total
+}

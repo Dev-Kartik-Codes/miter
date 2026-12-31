@@ -1,0 +1,5 @@
+// Negative Test 6: Sealed function indexing without bounds proof MUST FAIL
+@tier(sealed)
+total fn unchecked_read(xs: [i64], idx: i64) -> i64 {
+    xs[idx]
+}

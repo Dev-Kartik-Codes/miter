@@ -1,0 +1,13 @@
+// Negative Test 2: Blood count-holes/store.blood — push_read_param + caller_after_store
+// Storing a borrowed read parameter into a `mut` container creates two owners; MUST FAIL.
+fn push_read_param(mut out: Vec<i64>, a: Vec<i64>) {
+    out.push(a)
+}
+
+fn caller_after_store() -> i64 {
+    let a = [1, 2]
+    let mut out = [0]
+    push_read_param(mut out, a)
+    a.clear()
+    out[0]
+}

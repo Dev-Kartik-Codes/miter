@@ -1,0 +1,53 @@
+// Miter Example 1: Verified, Zero-Bounds-Check Array Sum & Clamped Safe Math
+// Unifies Rattle's contract-driven bounds elimination with Blood's clean semicolon-free syntax.
+
+@tier(sealed)
+total fn sum_slice(xs: [i64]) -> i64
+{
+    let mut acc = 0
+    let mut i = 0
+    while i < xs.len {
+        acc = acc + xs[i]
+        i = i + 1
+    }
+    acc
+}
+
+@tier(sealed)
+total fn safe_at(xs: [i64], idx: i64) -> i64
+    requires { idx >= 0 && idx < xs.len }
+{
+    xs[idx]
+}
+
+@tier(sealed)
+total fn safe_div(a: i64, b: i64) -> i64
+    requires { b > 0 }
+{
+    a / b
+}
+
+@tier(contracted)
+total fn non_neg_floor(x: i64) -> i64
+    requires { x >= 0 }
+    ensures { result >= 1 }
+{
+    x + 1
+}
+
+fn main() -> i64 needs { Stdio } {
+    let data = [10, 20, 30, 40, 50]
+    let sum = sum_slice(view data)
+    let mid = safe_at(view data, 2)
+    let q = safe_div(sum, 5)
+    let f = non_neg_floor(q)
+    println("sum:")
+    println(sum)
+    println("mid:")
+    println(mid)
+    println("avg:")
+    println(q)
+    println("floor+1:")
+    println(f)
+    0
+}

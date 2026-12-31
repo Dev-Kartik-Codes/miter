@@ -1,0 +1,7 @@
+// Negative Test 3: Blood count-holes/store.blood — split_then_reassign
+// Reassigning `base` while view slice `parts` is still read later MUST FAIL.
+fn split_then_reassign(mut base: str) -> i64 {
+    let parts = split(base, ",")
+    base = "z"
+    parts.len
+}

@@ -1,0 +1,5 @@
+// Negative Test 9: GhostCell / BrandedVec cross-region index MUST FAIL
+fn cross_arena(mut g1: Vec<i64>, mut g2: Vec<i64>) -> i64 {
+    let id1 = brand_push(mut g1, 42)
+    brand_get(g2, id1)
+}

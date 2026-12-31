@@ -1,0 +1,5 @@
+// Negative Test 7: Missing capability on qualified service method call (`Fs.write`)
+fn leaky_write(amount: i64) -> i64 fails { IoError } {
+    Fs.write("secret.txt", amount)
+    amount
+}

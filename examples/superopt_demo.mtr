@@ -1,0 +1,32 @@
+// Demonstrates Miter v0.2 Proof-Producing E-Graph Equality Saturation + Spec Adequacy Auditing
+
+@tier(contracted)
+total fn cancel_and_reduce(x: i64) -> i64
+    requires { x >= 0 }
+    ensures { result >= 0 }
+{
+    ((x * 8) / 8) + 0
+}
+
+@tier(contracted)
+total fn factor_kernel(a: i64, b: i64, c: i64) -> i64
+    ensures { result >= 0 || result < 0 }
+{
+    (a * b) + (a * c)
+}
+
+@tier(contracted)
+total fn shift_reduce(x: i64) -> i64
+    requires { x >= 0 }
+    ensures { result >= 0 }
+{
+    (x * 16) - (x - x)
+}
+
+@tier(contracted)
+total fn weak_spec_demo(x: i64) -> i64
+    requires { x >= 0 }
+    ensures { result >= 0 }
+{
+    x + 10
+}

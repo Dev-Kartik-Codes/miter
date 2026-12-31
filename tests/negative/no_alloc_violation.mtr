@@ -1,0 +1,6 @@
+// Negative Test 10: Heap allocation inside @no_alloc hot-path function MUST FAIL
+@no_alloc
+fn hot_path_alloc() -> i64 {
+    let tmp = [1, 2, 3, 4]
+    tmp.len
+}

@@ -1,0 +1,34 @@
+// Miter Example 2: Unified Capability Effects, Typed Failures, and Sandboxed Testing
+// Combines Blood's needs/fails/provide ergonomics with Miter's static pure/total isolation.
+
+service Fs
+service MemFs
+
+@tier(contracted)
+total fn share_base(amount: i64, people: i64) -> i64
+    requires { amount >= 0 && people > 0 }
+    ensures { result >= 0 }
+{
+    amount / people
+}
+
+fn write_bill(amount: i64, people: i64) -> i64 needs { Fs } fails { NoPeople, IoError } {
+    if people == 0 {
+        fail NoPeople
+    }
+    let each = amount / people
+    Fs.write("bill.txt", each)
+    each
+}
+
+fn main() -> i64 needs { Stdio } {
+    provide { MemFs } {
+        let base = share_base(2501, 3)
+        println("fair base share:")
+        println(base)
+        let extra = 2501 % 3
+        println("remainder cents:")
+        println(extra)
+    }
+    0
+}

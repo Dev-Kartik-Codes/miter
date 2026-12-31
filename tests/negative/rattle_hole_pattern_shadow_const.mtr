@@ -1,0 +1,10 @@
+// Negative Test 4: Rattle THREAT_MODEL.md — "Some LIMIT" misleading pattern binding
+// Uppercase constant LIMIT inside a match pattern silently binds a fresh variable in Rust/Rattle; MUST FAIL in Miter.
+const LIMIT: i64 = 100
+
+fn check_limit(x: i64) -> i64 {
+    match x {
+        LIMIT => 1,
+        _ => 0,
+    }
+}

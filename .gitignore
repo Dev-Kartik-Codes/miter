@@ -1,0 +1,6 @@
+/target/
+/.miter-cache/
+*.verdict
+*.tmp
+*.o
+*.out

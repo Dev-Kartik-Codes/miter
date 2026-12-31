@@ -1,0 +1,5 @@
+// Negative Test 5: Unified effect isolation — pure/total cannot call ambient IO
+total fn sneaky_io(x: i64) -> i64 {
+    println(x)
+    x
+}
