@@ -55,5 +55,5 @@ Every cache key is a full 256-bit digest over length-framed, domain-tagged tuple
 - Atomic temp-file + rename commits.
 - Changing any compiler version, flag, target, or axiom invalidates dependent verdicts automatically.
 
-## 7. Assurance Manifest (`miter.assurance.v1`)
-Emitted by `miterc audit` (and planned as an embedded ELF `.note.miter` / WASM custom section), declaring `query_key`, backend identity/seal status, index-check elision counts, division/contract proof counts, `axioms`, and per-function `(tier, pure, total, needs, fails)`.
+## 7. Assurance Manifest (`miter.assurance.v2`)
+Emitted by `miterc audit` (and planned as an embedded ELF `.note.miter` / WASM custom section), declaring `query_key`, backend identity/seal status, `total_index_sites`, `elided_bounds_checks`, `proved_div_sites`, `no_wrap_sites`, `non_neg_mod_sites`, `proved_ensures`, `axioms`, and per-function `(tier, pure, total, no_wrap_proved, overflow_wrap, needs, fails)`.

@@ -31,12 +31,18 @@ pub enum TypeExpr {
     Unit,
     Slice(Box<TypeExpr>),
     Vec(Box<TypeExpr>),
+    Secret(Box<TypeExpr>),
     Named(String),
 }
 
 impl TypeExpr {
     pub fn is_copy(&self) -> bool {
         matches!(self, TypeExpr::I64 | TypeExpr::U64 | TypeExpr::Bool | TypeExpr::Unit)
+            || matches!(self, TypeExpr::Secret(inner) if inner.is_copy())
+    }
+
+    pub fn is_secret(&self) -> bool {
+        matches!(self, TypeExpr::Secret(_))
     }
 
     pub fn display(&self) -> String {
@@ -48,6 +54,7 @@ impl TypeExpr {
             TypeExpr::Unit => "()".into(),
             TypeExpr::Slice(t) => format!("[{}]", t.display()),
             TypeExpr::Vec(t) => format!("Vec<{}>", t.display()),
+            TypeExpr::Secret(t) => format!("Secret<{}>", t.display()),
             TypeExpr::Named(n) => n.clone(),
         }
     }
@@ -112,6 +119,7 @@ pub struct FnDecl {
     pub is_total: bool,
     pub is_constant_time: bool,
     pub is_no_alloc: bool,
+    pub overflow_wrap: bool,
     pub params: Vec<Param>,
     pub ret: TypeExpr,
     pub needs: Vec<String>,
@@ -175,6 +183,11 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    Shl,
+    Shr,
+    BitAnd,
+    BitOr,
+    BitXor,
     Eq,
     Ne,
     Lt,
@@ -265,6 +278,7 @@ pub enum Expr {
     },
     While {
         cond: Box<Expr>,
+        decreases: Option<Box<Expr>>,
         body: Block,
         span: Span,
     },

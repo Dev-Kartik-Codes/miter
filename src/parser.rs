@@ -80,6 +80,7 @@ impl Parser {
             let mut is_total = false;
             let mut is_constant_time = false;
             let mut is_no_alloc = false;
+            let mut overflow_wrap = false;
 
             while matches!(self.peek().kind, TokenKind::At | TokenKind::Hash) {
                 let is_hash = matches!(self.peek().kind, TokenKind::Hash);
@@ -88,7 +89,6 @@ impl Parser {
                     self.expect(&TokenKind::LBracket)?;
                 }
                 let (attr, sp) = match self.peek().kind.clone() {
-                    TokenKind::Tier => { let s = self.advance().span; ("tier".to_string(), s) }
                     TokenKind::Pure => { let s = self.advance().span; ("pure".to_string(), s) }
                     TokenKind::Total => { let s = self.advance().span; ("total".to_string(), s) }
                     _ => self.expect_ident()?,
@@ -110,6 +110,21 @@ impl Parser {
                                 });
                             }
                         };
+                        self.expect(&TokenKind::RParen)?;
+                    }
+                    "overflow" => {
+                        self.expect(&TokenKind::LParen)?;
+                        let (val, vsp) = self.expect_ident()?;
+                        match val.as_str() {
+                            "wrap" => overflow_wrap = true,
+                            "trap" => overflow_wrap = false,
+                            _ => {
+                                return Err(ParseError {
+                                    message: format!("unknown overflow mode '{}' (expected 'wrap' or 'trap')", val),
+                                    span: vsp,
+                                });
+                            }
+                        }
                         self.expect(&TokenKind::RParen)?;
                     }
                     "pure" => is_pure = true,
@@ -147,7 +162,7 @@ impl Parser {
                 TokenKind::Struct => structs.push(self.parse_struct()?),
                 TokenKind::Enum => enums.push(self.parse_enum()?),
                 TokenKind::Service => services.push(self.parse_service()?),
-                TokenKind::Fn => funcs.push(self.parse_fn(tier, is_pure, is_total, is_constant_time, is_no_alloc)?),
+                TokenKind::Fn => funcs.push(self.parse_fn(tier, is_pure, is_total, is_constant_time, is_no_alloc, overflow_wrap)?),
                 other => {
                     return Err(ParseError {
                         message: format!("unexpected top-level token {:?}", other),
@@ -280,8 +295,14 @@ impl Parser {
                     "Vec" => {
                         self.expect(&TokenKind::Lt)?;
                         let inner = self.parse_type()?;
-                        self.expect(&TokenKind::Gt)?;
+                        self.expect_gt_type()?;
                         Ok(TypeExpr::Vec(Box::new(inner)))
+                    }
+                    "Secret" => {
+                        self.expect(&TokenKind::Lt)?;
+                        let inner = self.parse_type()?;
+                        self.expect_gt_type()?;
+                        Ok(TypeExpr::Secret(Box::new(inner)))
                     }
                     _ => Ok(TypeExpr::Named(s)),
                 }
@@ -289,6 +310,27 @@ impl Parser {
             other => Err(ParseError {
                 message: format!("expected type expression, found {:?}", other),
                 span: self.peek().span,
+            }),
+        }
+    }
+
+    fn expect_gt_type(&mut self) -> Result<Token, ParseError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Gt => {
+                self.pos += 1;
+                Ok(tok)
+            }
+            TokenKind::Shr => {
+                // Split `>>` into two `>` tokens so nested generics like `Vec<Vec<i64>>` parse cleanly.
+                let idx = self.pos.min(self.tokens.len() - 1);
+                self.tokens[idx].kind = TokenKind::Gt;
+                self.tokens[idx].span.col += 1;
+                Ok(tok)
+            }
+            other => Err(ParseError {
+                message: format!("expected Gt, found {:?}", other),
+                span: tok.span,
             }),
         }
     }
@@ -322,6 +364,7 @@ impl Parser {
         is_total: bool,
         is_constant_time: bool,
         is_no_alloc: bool,
+        overflow_wrap: bool,
     ) -> Result<FnDecl, ParseError> {
         let sp = self.expect(&TokenKind::Fn)?.span;
         let (name, _) = self.expect_ident()?;
@@ -396,6 +439,7 @@ impl Parser {
             is_total,
             is_constant_time,
             is_no_alloc,
+            overflow_wrap,
             params,
             ret,
             needs,
@@ -540,17 +584,22 @@ impl Parser {
         match kind {
             TokenKind::PipePipe => Some((1, 2, BinOp::Or)),
             TokenKind::AmpAmp => Some((3, 4, BinOp::And)),
-            TokenKind::EqEq => Some((5, 6, BinOp::Eq)),
-            TokenKind::NotEq => Some((5, 6, BinOp::Ne)),
-            TokenKind::Lt => Some((7, 8, BinOp::Lt)),
-            TokenKind::LtEq => Some((7, 8, BinOp::Le)),
-            TokenKind::Gt => Some((7, 8, BinOp::Gt)),
-            TokenKind::GtEq => Some((7, 8, BinOp::Ge)),
-            TokenKind::Plus => Some((9, 10, BinOp::Add)),
-            TokenKind::Minus => Some((9, 10, BinOp::Sub)),
-            TokenKind::Star => Some((11, 12, BinOp::Mul)),
-            TokenKind::Slash => Some((11, 12, BinOp::Div)),
-            TokenKind::Percent => Some((11, 12, BinOp::Mod)),
+            TokenKind::Pipe => Some((4, 5, BinOp::BitOr)),
+            TokenKind::Caret => Some((5, 6, BinOp::BitXor)),
+            TokenKind::Amp => Some((6, 7, BinOp::BitAnd)),
+            TokenKind::EqEq => Some((7, 8, BinOp::Eq)),
+            TokenKind::NotEq => Some((7, 8, BinOp::Ne)),
+            TokenKind::Lt => Some((9, 10, BinOp::Lt)),
+            TokenKind::LtEq => Some((9, 10, BinOp::Le)),
+            TokenKind::Gt => Some((9, 10, BinOp::Gt)),
+            TokenKind::GtEq => Some((9, 10, BinOp::Ge)),
+            TokenKind::Shl => Some((10, 11, BinOp::Shl)),
+            TokenKind::Shr => Some((10, 11, BinOp::Shr)),
+            TokenKind::Plus => Some((11, 12, BinOp::Add)),
+            TokenKind::Minus => Some((11, 12, BinOp::Sub)),
+            TokenKind::Star => Some((13, 14, BinOp::Mul)),
+            TokenKind::Slash => Some((13, 14, BinOp::Div)),
+            TokenKind::Percent => Some((13, 14, BinOp::Mod)),
             _ => None,
         }
     }
@@ -731,9 +780,23 @@ impl Parser {
             TokenKind::While => {
                 self.advance();
                 let cond = self.parse_expr()?;
+                self.skip_newlines();
+                let decreases = if matches!(self.peek().kind, TokenKind::Decreases) {
+                    self.advance();
+                    self.expect(&TokenKind::LBrace)?;
+                    self.skip_newlines();
+                    let d = self.parse_expr()?;
+                    self.skip_newlines();
+                    self.expect(&TokenKind::RBrace)?;
+                    Some(Box::new(d))
+                } else {
+                    None
+                };
+                self.skip_newlines();
                 let body = self.parse_block()?;
                 Ok(Expr::While {
                     cond: Box::new(cond),
+                    decreases,
                     body,
                     span: tok.span,
                 })

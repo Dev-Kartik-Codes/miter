@@ -114,8 +114,8 @@ impl Sha256 {
     }
 }
 
-pub const COMPILER_ID: &str = "miterc-0.2.0-frontier";
-pub const CACHE_DOMAIN: &str = "miter.check.v2";
+pub const COMPILER_ID: &str = "miterc-0.3.0-hardened";
+pub const CACHE_DOMAIN: &str = "miter.check.v3";
 
 pub fn compute_query_key(src: &str, mode: &str, target: &str) -> String {
     let mut h = Sha256::new();

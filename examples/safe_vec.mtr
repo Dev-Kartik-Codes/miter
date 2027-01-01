@@ -2,6 +2,7 @@
 // Unifies Rattle's contract-driven bounds elimination with Blood's clean semicolon-free syntax.
 
 @tier(sealed)
+@overflow(wrap)
 total fn sum_slice(xs: [i64]) -> i64
 {
     let mut acc = 0
@@ -29,7 +30,7 @@ total fn safe_div(a: i64, b: i64) -> i64
 
 @tier(contracted)
 total fn non_neg_floor(x: i64) -> i64
-    requires { x >= 0 }
+    requires { x >= 0 && x <= 1000000 }
     ensures { result >= 1 }
 {
     x + 1

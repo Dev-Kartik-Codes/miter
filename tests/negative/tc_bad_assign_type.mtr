@@ -1,0 +1,6 @@
+// Regression: fail-closed typechecker rejects mismatched reassignment type
+fn f() -> i64 {
+    let mut x: i64 = 1
+    x = "hello"
+    x
+}

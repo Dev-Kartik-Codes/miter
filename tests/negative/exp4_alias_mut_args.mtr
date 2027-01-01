@@ -1,0 +1,8 @@
+// Regression for exp4: aliasing mutable arguments MUST FAIL
+fn swap_bad(mut a: Vec<i64>, mut b: Vec<i64>) -> i64 {
+    a.len + b.len
+}
+
+fn caller(mut v: Vec<i64>) -> i64 {
+    swap_bad(mut v, mut v)
+}

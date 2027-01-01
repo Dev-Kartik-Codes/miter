@@ -1,0 +1,5 @@
+// Regression for exp10: unproved signed i64 overflow in sealed fn MUST FAIL
+@tier(sealed)
+total fn add_unbounded(a: i64, b: i64) -> i64 {
+    a + b
+}

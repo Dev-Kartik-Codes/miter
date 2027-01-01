@@ -1,0 +1,8 @@
+// Regression: fail-closed typechecker rejects non-bool `if` condition
+fn f() -> i64 {
+    if 42 {
+        1
+    } else {
+        0
+    }
+}
