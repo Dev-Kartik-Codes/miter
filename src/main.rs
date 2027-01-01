@@ -247,7 +247,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             let st = Command::new("gcc")
-                .args(["-O2", "-std=gnu11", "-o"])
+                .args(["-O2", "-std=gnu11", "-ffp-contract=off", "-o"])
                 .arg(&out)
                 .arg(&c_path)
                 .arg("-lm")
@@ -278,7 +278,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             let status = Command::new("gcc")
-                .args(["-O3", "-std=gnu11", "-o"])
+                .args(["-O3", "-std=gnu11", "-ffp-contract=off", "-o"])
                 .arg(&out)
                 .arg(&c_path)
                 .arg("-lm")

@@ -32,9 +32,14 @@ jobs:
           ./target/miterc audit examples/lcg_sum.mtr | grep -q '"non_neg_mod_sites": 2'
           test "$(./target/miterc run examples/lcg_sum.mtr)" = "374732736"
           test "$(./target/miterc run examples/lcg_sum.mtr --force-checked)" = "374732736"
+          echo "GCC: $(gcc --version | head -n1)"
           ./target/miterc check examples/v04_showcase.mtr --cache-dir .miter-cache
-          test "$(./target/miterc run examples/v04_showcase.mtr | tr '\n' ',')" = "5,12.5663706144,25,0,42,100,5,150,90,50,"
-          test "$(./target/miterc run examples/nbody_bench.mtr)" = "-0.555580468683"
+          SHOW_OUT=$(./target/miterc run examples/v04_showcase.mtr | tr '\n' ',')
+          echo "v04_showcase: $SHOW_OUT"
+          test "$SHOW_OUT" = "5,12.5663706144,25,0,42,100,5,150,90,50,"
+          NB_OUT=$(./target/miterc run examples/nbody_bench.mtr)
+          echo "nbody_bench: $NB_OUT"
+          test "$NB_OUT" = "-0.555580468683"
           ./target/miterc audit examples/vec_scan_bench.mtr | grep -q '"elided_bounds_checks": 1'
 
       - name: Verify standalone miter-kernel certificate checking & tamper rejection
