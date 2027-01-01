@@ -1,0 +1,3 @@
+// v0.4 regression: unknown struct field MUST FAIL
+struct Point { x: f64, y: f64 }
+fn bad(p: Point) -> f64 { p.z }

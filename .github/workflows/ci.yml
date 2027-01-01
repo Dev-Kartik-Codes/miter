@@ -12,12 +12,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build miterc (release, zero warnings)
+      - name: Build miterc 0.4.0 and standalone miter-kernel (zero warnings)
         run: |
           mkdir -p target
+          rustc -O -D warnings --edition=2021 src/kernel.rs -o target/miter-kernel
           rustc -O -D warnings --edition=2021 src/main.rs -o target/miterc
 
-      - name: Run positive examples & cache verification
+      - name: Run positive examples, multi-file imports, and cache verification
         run: |
           rm -rf .miter-cache
           ./target/miterc check examples/safe_vec.mtr --cache-dir .miter-cache
@@ -31,6 +32,48 @@ jobs:
           ./target/miterc audit examples/lcg_sum.mtr | grep -q '"non_neg_mod_sites": 2'
           test "$(./target/miterc run examples/lcg_sum.mtr)" = "374732736"
           test "$(./target/miterc run examples/lcg_sum.mtr --force-checked)" = "374732736"
+          ./target/miterc check examples/v04_showcase.mtr --cache-dir .miter-cache
+          test "$(./target/miterc run examples/v04_showcase.mtr | tr '\n' ',')" = "5,12.5663706144,25,0,42,100,5,150,90,50,"
+          test "$(./target/miterc run examples/nbody_bench.mtr)" = "-0.555580468683"
+          ./target/miterc audit examples/vec_scan_bench.mtr | grep -q '"elided_bounds_checks": 1'
+
+      - name: Verify standalone miter-kernel certificate checking & tamper rejection
+        run: |
+          ./target/miterc cert examples/lcg_sum.mtr -o /tmp/ci_lcg.mcert
+          ./target/miter-kernel verify /tmp/ci_lcg.mcert | grep -q "KERNEL_OK"
+          printf 'MITER-CERT-V1\nNO_WRAP evil 1:1 0 999999999999999999999\nEND-MITER-CERT-V1\n' > /tmp/ci_bad1.mcert
+          printf 'MITER-CERT-V1\nEGRAPH_RULE 0 0 cancel_mul_div [proof: no_wrap]\nEND-MITER-CERT-V1\n' > /tmp/ci_bad2.mcert
+          printf 'MITER-CERT-V1\nDIV_SAFE evil 1:1 -9223372036854775808 0 -1 0\nEND-MITER-CERT-V1\n' > /tmp/ci_bad3.mcert
+          ! ./target/miter-kernel verify /tmp/ci_bad1.mcert
+          ! ./target/miter-kernel verify /tmp/ci_bad2.mcert
+          ! ./target/miter-kernel verify /tmp/ci_bad3.mcert
+          rm -f /tmp/ci_lcg.mcert /tmp/ci_bad1.mcert /tmp/ci_bad2.mcert /tmp/ci_bad3.mcert
+
+      - name: Verify miterc test property runner, binary shrinking, and --replay
+        run: |
+          ./target/miterc test examples/prop_demo.mtr --iters 500 --seed 42
+          printf '@property\nfn prop_small(x: i64) { assert(x < 50) }\n' > /tmp/ci_sh_pos.mtr
+          OUTP=$(./target/miterc test /tmp/ci_sh_pos.mtr --iters 500 --seed 12345 2>&1 || true)
+          echo "$OUTP"
+          echo "$OUTP" | grep -q "original: (100) -> shrunk: (50)"
+          ! ./target/miterc test /tmp/ci_sh_pos.mtr --replay 'prop_small:50'
+          printf '@property\nfn prop_neg(x: i64) { assert(x > -50) }\n' > /tmp/ci_sh_neg.mtr
+          OUTN=$(./target/miterc test /tmp/ci_sh_neg.mtr --iters 500 --seed 99 2>&1 || true)
+          echo "$OUTN"
+          echo "$OUTN" | grep -q "original: (-100) -> shrunk: (-50)"
+          rm -f /tmp/ci_sh_pos.mtr /tmp/ci_sh_neg.mtr
+
+      - name: Verify multi-file import cycle detection and extern "C" FFI
+        run: |
+          mkdir -p /tmp/ci_cyc
+          printf 'import "b.mtr"\nfn a() -> i64 { 1 }\n' > /tmp/ci_cyc/a.mtr
+          printf 'import "a.mtr"\nfn b() -> i64 { 2 }\n' > /tmp/ci_cyc/b.mtr
+          OUTC=$(./target/miterc check /tmp/ci_cyc/a.mtr --cache-dir .miter-cache 2>&1 || true)
+          echo "$OUTC" | grep -q "error\[E_IMPORT_CYCLE\]"
+          rm -rf /tmp/ci_cyc
+          printf 'extern "C" fn labs(x: i64) -> i64\n@tier(safe)\nfn main() -> i64 needs { Stdio, UnsafeFFI } { println(labs(-12345)); 0 }\n' > /tmp/ci_ffi.mtr
+          test "$(./target/miterc run /tmp/ci_ffi.mtr)" = "12345"
+          rm -f /tmp/ci_ffi.mtr
 
       - name: Run proof-producing e-graph optimizer & spec mutation audit
         run: |
@@ -45,11 +88,9 @@ jobs:
         run: |
           HA=$(./target/miterc semhash examples/rename_a.mtr)
           HB=$(./target/miterc semhash examples/rename_b.mtr)
-          echo "rename_a: $HA"
-          echo "rename_b: $HB"
           test "$HA" = "$HB"
 
-      - name: Run runtime division/modulo trap checks (zero UB in safe tier)
+      - name: Run runtime traps & ring-deferral edge cases
         run: |
           printf '@tier(safe)\nfn d(a: i64, b: i64) -> i64 { a / b }\nfn main() -> i64 { d(10, 0) }\n' > /tmp/ci_div0.mtr
           printf '@tier(safe)\nfn d(a: i64, b: i64) -> i64 { a / b }\nfn main() -> i64 { d(-9223372036854775807 - 1, -1) }\n' > /tmp/ci_divmin.mtr
@@ -59,22 +100,14 @@ jobs:
           ./target/miterc run /tmp/ci_divmin.mtr; RC2=$?
           ./target/miterc run /tmp/ci_mod0.mtr; RC3=$?
           set -e
-          test "$RC1" -eq 102
-          test "$RC2" -eq 102
-          test "$RC3" -eq 103
-          rm -f /tmp/ci_div0.mtr /tmp/ci_divmin.mtr /tmp/ci_mod0.mtr
-
-      - name: Verify modular-ring deferral edge cases (0-trip loop & nested write)
-        run: |
+          test "$RC1" -eq 102 && test "$RC2" -eq 102 && test "$RC3" -eq 103
           printf '@tier(sealed)\n@overflow(wrap)\ntotal fn zt(n: i64) -> i64 requires { n >= 0 } {\n  let mut s = 500\n  let mut i = 0\n  while i < n {\n    s = (s * 13 + 5) & 255\n    i = i + 1\n  }\n  s\n}\nfn main() -> i64 needs { Stdio } { println(zt(0)); println(zt(3)); 0 }\n' > /tmp/ci_zt.mtr
-          ZT_OUT=$(./target/miterc run /tmp/ci_zt.mtr | tr '\n' ',')
-          test "$ZT_OUT" = "500,151,"
+          test "$(./target/miterc run /tmp/ci_zt.mtr | tr '\n' ',')" = "500,151,"
           printf '@tier(safe)\nfn nw(n: i64) -> i64 {\n  let mut s = 7\n  let mut i = 0\n  while i < n {\n    s = (s * 13 + 5) & 255\n    if i == 2 { s = 999 }\n    i = i + 1\n  }\n  s\n}\nfn main() -> i64 needs { Stdio } { println(nw(3)); println(nw(4)); 0 }\n' > /tmp/ci_nw.mtr
-          NW_OUT=$(./target/miterc run /tmp/ci_nw.mtr | tr '\n' ',')
-          test "$NW_OUT" = "999,192,"
-          rm -f /tmp/ci_zt.mtr /tmp/ci_nw.mtr
+          test "$(./target/miterc run /tmp/ci_nw.mtr | tr '\n' ',')" = "999,192,"
+          rm -f /tmp/ci_div0.mtr /tmp/ci_divmin.mtr /tmp/ci_mod0.mtr /tmp/ci_zt.mtr /tmp/ci_nw.mtr
 
-      - name: Run all negative soundness, security & typechecker regression tests (exact error codes)
+      - name: Run all 36 negative soundness, security & typechecker regression tests (exact codes)
         run: |
           COUNT=0
           while IFS=$'\t' read -r file want; do
@@ -91,4 +124,3 @@ jobs:
           done < tests/negative/expected_codes.tsv
           echo "Verified $COUNT negative tests with exact expected error codes."
           test "$COUNT" -eq "$(ls tests/negative/*.mtr | wc -l)"
-

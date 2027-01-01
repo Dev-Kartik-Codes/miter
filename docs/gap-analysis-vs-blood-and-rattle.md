@@ -183,3 +183,20 @@ All **P0 soundness/security lies**, all **fail-closed type-checker false-passes*
 - **Not yet closed (P2/P3)**: standalone zero-search `miter-kernel` proof checker (re-verifying `prover.rs` witnesses + `egraph.rs` logs independently), full CFG `spec-audit`, real multi-workload benchmark suite (`json_parse`, `blake3`, `zlib`, `bgrep`, `nbody`, BVH), LLVM/Cranelift native backend for general code, and self-hosting.
 - **Note on `local_elem_escape`**: `Vec<Vec<T>>` now parses cleanly, but element-borrow-across-`clear` for heap `Vec<Vec<T>>` awaits full heap container codegen/ownership modeling (P1).
 
+---
+
+## 8. `v0.4.0` Production Foundation Update
+
+Closed in `v0.4.0`:
+- **Core language**: `f64` (+ `sqrt`/`fabs`/`sin`/`cos`/`floor`), `struct` declarations/literals/field reads & writes (topologically ordered C structs), `enum` tagged unions with typed payloads, exhaustive `match` (`E_NON_EXHAUSTIVE_MATCH`), `for i in a..b` (auto bounds elision & termination), slice sub-ranges `xs[lo..hi]` (`miter_slice_checked` / proved elision), heap `Vec<i64>`/`Vec<f64>` (`vec_new`, `.push()`, `.pop()`, `.free()`), `E_ARG_TYPE_MISMATCH`, and `extern "C"` FFI (`UnsafeFFI` effect + blocked inside `@tier(sealed)`).
+- **Multi-file modules**: cycle-safe `import "rel/path.mtr"` (`src/modules.rs`, `E_IMPORT_CYCLE`) with cache invalidation and starter `std/math.mtr`.
+- **Standalone proof kernel (`src/kernel.rs` → `target/miter-kernel`)**: independently checks `.mcert` witness certificates (`NO_WRAP`, `DIV_SAFE`, `NON_NEG_MOD`, `BOUNDS_OK`, `EGRAPH_RULE`) with zero shared code from `miterc`; rejects forged certificates.
+- **Property testing (`miterc test`)**: SplitMix64 PRNG, edge-case corpus, POSIX-safe `volatile`/`setjmp` binary shrinking (`100 → 50`, `-100 → -50` in 8 probes), and deterministic `--replay`.
+- **Negative suite**: expanded from 28 → **36 / 36** exact diagnostic code checks.
+- **Multi-workload benchmarks**: `lcg_sum` (`80.17 ms` vs Blood `82.76 ms` / Rust `82.44 ms`), `orbit_energy` (`585.65 ms` vs C `602.88 ms` / Rust `604.88 ms`), `vec_scan` (`77.10 ms` vs C `64.50 ms` / Rust `70.74 ms`).
+
+**Still genuinely open on the path to `v1.0.0` (do not overclaim)**:
+- Generics `<T>` & monomorphization/specialization, traits/`impl`, first-class closures, heap `HashMap`/`String` stdlib, real `try`/`catch` error-value propagation, structured concurrency (`scope`/`fork`/`race`), verified `asm fn` / SIMD intrinsics, `local_elem_escape` for heap `Vec<Vec<T>>`.
+- Replacing C23/GCC with an LLVM/Cranelift native backend (+ WASM/ARM64/GPU targets), LSP server, package manager, debugger info, full-CFG `spec-audit`, formally verified (`Lean`/`Rocq`) `miter-kernel`, and byte-for-byte self-hosting bootstrap.
+
+

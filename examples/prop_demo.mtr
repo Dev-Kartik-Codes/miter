@@ -1,0 +1,32 @@
+// Miter v0.4.0 Property-Based Testing Demo (`miterc test examples/prop_demo.mtr`)
+// Passing unit tests + passing property test with SplitMix64 PRNG and edge-case corpus.
+// For shrinking + replay demo, run `miterc test` on a failing property (verified in CI!).
+
+@test
+fn test_arith() {
+    assert(2 + 2 == 4)
+    assert((16 >> 2) == 4)
+    assert((3 | 4) == 7)
+}
+
+@test
+fn test_for_sum() {
+    let xs = [10, 20, 30, 40]
+    let mut s = 0
+    for i in 0..xs.len {
+        s = s + xs[i]
+    }
+    assert(s == 100)
+}
+
+@overflow(wrap)
+@property
+fn prop_add_comm(a: i64, b: i64) {
+    assert(a + b == b + a)
+}
+
+@overflow(wrap)
+@property
+fn prop_double_eq_shift(a: i64) {
+    assert(a + a == (a << 1))
+}

@@ -1,0 +1,6 @@
+// v0.4 regression: heap vec_new() inside @no_alloc MUST FAIL
+@no_alloc
+fn bad() -> i64 {
+    let v: Vec<i64> = vec_new()
+    v.len
+}

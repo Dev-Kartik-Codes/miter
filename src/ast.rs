@@ -26,6 +26,7 @@ impl VerifyTier {
 pub enum TypeExpr {
     I64,
     U64,
+    F64,
     Bool,
     Str,
     Unit,
@@ -37,7 +38,7 @@ pub enum TypeExpr {
 
 impl TypeExpr {
     pub fn is_copy(&self) -> bool {
-        matches!(self, TypeExpr::I64 | TypeExpr::U64 | TypeExpr::Bool | TypeExpr::Unit)
+        matches!(self, TypeExpr::I64 | TypeExpr::U64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Unit)
             || matches!(self, TypeExpr::Secret(inner) if inner.is_copy())
     }
 
@@ -45,10 +46,15 @@ impl TypeExpr {
         matches!(self, TypeExpr::Secret(_))
     }
 
+    pub fn is_f64(&self) -> bool {
+        matches!(self, TypeExpr::F64) || matches!(self, TypeExpr::Secret(inner) if inner.is_f64())
+    }
+
     pub fn display(&self) -> String {
         match self {
             TypeExpr::I64 => "i64".into(),
             TypeExpr::U64 => "u64".into(),
+            TypeExpr::F64 => "f64".into(),
             TypeExpr::Bool => "bool".into(),
             TypeExpr::Str => "str".into(),
             TypeExpr::Unit => "()".into(),
@@ -101,13 +107,21 @@ pub struct StructDecl {
 #[derive(Debug, Clone)]
 pub struct EnumDecl {
     pub name: String,
-    pub variants: Vec<(String, bool)>, // (variant_name, has_payload)
+    pub variants: Vec<(String, Option<TypeExpr>)>, // (variant_name, payload_type)
     pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct ServiceDecl {
     pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternFnDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: TypeExpr,
     pub span: Span,
 }
 
@@ -120,6 +134,8 @@ pub struct FnDecl {
     pub is_constant_time: bool,
     pub is_no_alloc: bool,
     pub overflow_wrap: bool,
+    pub is_test: bool,
+    pub is_property: bool,
     pub params: Vec<Param>,
     pub ret: TypeExpr,
     pub needs: Vec<String>,
@@ -216,6 +232,7 @@ pub enum Pattern {
     Wildcard,
     Variant { enum_name: Option<String>, name: String, binding: Option<String> },
     IntLit(i128),
+    BoolLit(bool),
     Ident(String),
 }
 
@@ -228,12 +245,24 @@ pub struct CallArg {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Int(i128, Span),
+    Float(String, Span),
     Bool(bool, Span),
     Str(String, Span),
     Var(String, Span),
     Move(Box<Expr>, Span),
     View(Box<Expr>, Span),
     ArrayLit(Vec<Expr>, Span),
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+        span: Span,
+    },
+    EnumVariant {
+        enum_name: Option<String>,
+        variant: String,
+        payload: Option<Box<Expr>>,
+        span: Span,
+    },
     Field {
         obj: Box<Expr>,
         field: String,
@@ -242,6 +271,12 @@ pub enum Expr {
     Index {
         obj: Box<Expr>,
         idx: Box<Expr>,
+        span: Span,
+    },
+    SliceRange {
+        obj: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
         span: Span,
     },
     Len {
@@ -282,6 +317,13 @@ pub enum Expr {
         body: Block,
         span: Span,
     },
+    ForRange {
+        var: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        body: Block,
+        span: Span,
+    },
     Match {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
@@ -299,14 +341,18 @@ impl Expr {
     pub fn span(&self) -> Span {
         match self {
             Expr::Int(_, s)
+            | Expr::Float(_, s)
             | Expr::Bool(_, s)
             | Expr::Str(_, s)
             | Expr::Var(_, s)
             | Expr::Move(_, s)
             | Expr::View(_, s)
             | Expr::ArrayLit(_, s)
+            | Expr::StructLit { span: s, .. }
+            | Expr::EnumVariant { span: s, .. }
             | Expr::Field { span: s, .. }
             | Expr::Index { span: s, .. }
+            | Expr::SliceRange { span: s, .. }
             | Expr::Len { span: s, .. }
             | Expr::Call { span: s, .. }
             | Expr::MethodCall { span: s, .. }
@@ -314,6 +360,7 @@ impl Expr {
             | Expr::Un { span: s, .. }
             | Expr::If { span: s, .. }
             | Expr::While { span: s, .. }
+            | Expr::ForRange { span: s, .. }
             | Expr::Match { span: s, .. }
             | Expr::Try { span: s, .. }
             | Expr::Block(_, s) => *s,
@@ -323,9 +370,11 @@ impl Expr {
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub imports: Vec<String>,
     pub consts: Vec<ConstDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub services: Vec<ServiceDecl>,
+    pub externs: Vec<ExternFnDecl>,
     pub funcs: Vec<FnDecl>,
 }

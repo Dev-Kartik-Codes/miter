@@ -55,3 +55,31 @@ Host: Ubuntu 24.04 x86-64, 4 vCPU, 15 GiB RAM (`avx2`/`bmi2`/`sse4_2`). Rattle (
 | `examples/safe_vec.mtr` bounds checks elided | `2 / 2 (100%)` | Verified in generated C (`xs.ptr[i]`, `xs.ptr[idx]`) |
 | Negative soundness/security/type tests | **`28 / 28 (100%)`** | Exact expected error code asserted via `tests/negative/expected_codes.tsv` |
 | Runtime safety traps (`safe` tier) | `div0=102`, `INT64_MIN/-1=102`, `mod0=103` | Zero raw C UB on unproved divisions/modulos |
+
+## Verified Multi-Workload Benchmarks (`v0.4.0`, Jan 1, 2027, 5 interleaved rounds, exact stdout parity)
+
+### A. `lcg_sum` 50M (integer loop + ring-mask deferral, exact output `374732736`)
+| Contender | Min | Median | Max | Binary Size |
+|---|---|---|---|---|
+| **Miter `0.4.0` (NO wrap, `gcc -O3`)** | `79.70 ms` | **`80.17 ms`** | `93.46 ms` | `16,024 B` |
+| Rust `1.100.0` `-O` (unchecked) | `80.20 ms` | `82.44 ms` | `87.67 ms` | `4,493,176 B` |
+| Blood `0.0.28` `--opt 3` (LLVM) | `80.04 ms` | `82.76 ms` | `87.05 ms` | `194,904 B` |
+| Rust `1.100.0` `-O` (checked) | `81.70 ms` | `84.06 ms` | `89.98 ms` | `4,493,176 B` |
+| C `gcc -O3` (`uint64_t`) | `102.62 ms` | `104.25 ms` | `105.67 ms` | `15,968 B` |
+| C `gcc -O3` (`int64_t`) | `196.11 ms` | `197.91 ms` | `214.64 ms` | `15,976 B` |
+
+### B. `orbit_energy` 20M (`f64` + `struct Body` + `sqrt` + `for` range, exact output `-0.555580468683`)
+| Contender | Min | Median | Max | Binary Size |
+|---|---|---|---|---|
+| **Miter `0.4.0` (`@tier(sealed) total fn`, `gcc -O3`)** | `565.70 ms` | **`585.65 ms`** | `601.49 ms` | `16,032 B` |
+| C `gcc -O3` (`-lm`) | `593.49 ms` | `602.88 ms` | `635.47 ms` | `15,968 B` |
+| Rust `1.100.0` `-O` | `594.19 ms` | `604.88 ms` | `623.49 ms` | `4,518,512 B` |
+
+### C. `vec_scan` 5M × 10 (heap `Vec<i64>` + `for i in 0..xs.len`, exact output `25574569920`)
+| Contender | Min | Median | Max | Binary Size |
+|---|---|---|---|---|
+| C `gcc -O3` (unchecked) | `62.29 ms` | **`64.50 ms`** | `81.30 ms` | `16,056 B` |
+| Rust `1.100.0` `-O` (checked slice) | `67.96 ms` | `70.74 ms` | `86.93 ms` | `4,495,504 B` |
+| Miter `0.4.0` (bounds elided `1/1`, `gcc -O3`) | `71.81 ms` | `77.10 ms` | `345.56 ms` | `16,240 B` |
+
+*(Blood `0.0.28` was not benchmarked on `orbit_energy`/`vec_scan` due to Blood package syntax/API differences in this turn. `v0.4.0` verification suite: **36/36** negative tests exact match, standalone `miter-kernel` verifies `lcg_sum.mcert` (12 obligations) and rejects 3 forged certificates, `miterc test` shrinks `100 → 50` and `-100 → -50` in 8 probes with `--replay`.)*

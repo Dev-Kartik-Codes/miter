@@ -43,10 +43,12 @@ pub fn audit_specs(prog: &Program) -> Vec<SpecAuditReport> {
             mfn.tier = VerifyTier::Contracted;
             mfn.body.tail = Some(Box::new(mutated_tail.clone()));
             let mprog = Program {
+                imports: Vec::new(),
                 consts: prog.consts.clone(),
                 structs: prog.structs.clone(),
                 enums: prog.enums.clone(),
                 services: prog.services.clone(),
+                externs: prog.externs.clone(),
                 funcs: vec![mfn],
             };
             let (_cert, diags) = prover::prove_program(&mprog);

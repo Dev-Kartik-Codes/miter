@@ -1,0 +1,7 @@
+// v0.4 regression: @tier(sealed) calling untrusted extern "C" MUST FAIL
+extern "C" fn puts(s: str) -> i64
+
+@tier(sealed)
+fn bad() -> i64 needs { UnsafeFFI } {
+    puts("unsafe")
+}

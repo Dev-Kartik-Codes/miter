@@ -1,0 +1,68 @@
+// Miter v0.4.0 End-to-End Language Showcase:
+// Multi-file import, f64, structs, enums with typed payloads, exhaustive match,
+// for-range loops with automatic bounds elision, slice sub-ranges, and heap Vec!
+
+import "../std/math.mtr"
+
+struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+enum Shape {
+    Circle(f64),
+    Square(f64),
+    Empty,
+}
+
+@tier(sealed)
+total fn vec2_len(p: Vec2) -> f64 {
+    sqrt(p.x * p.x + p.y * p.y)
+}
+
+@tier(sealed)
+total fn shape_area(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => 3.141592653589793 * r * r,
+        Shape::Square(side) => side * side,
+        Shape::Empty => 0.0,
+    }
+}
+
+@tier(sealed)
+@overflow(wrap)
+total fn sum_for(xs: [i64]) -> i64 {
+    let mut acc = 0
+    for i in 0..xs.len {
+        acc = acc + xs[i]
+    }
+    acc
+}
+
+fn main() -> i64 needs { Stdio } {
+    let p = Vec2 { x: 3.0, y: 4.0 }
+    println(vec2_len(p))
+
+    let c = Shape::Circle(2.0)
+    let q = Shape::Square(5.0)
+    let e = Shape::Empty
+    println(shape_area(c))
+    println(shape_area(q))
+    println(shape_area(e))
+
+    println(abs_i64(-42))
+    println(clamp_i64(150, 0, 100))
+
+    let mut hv: Vec<i64> = vec_new()
+    for i in 1..6 {
+        hv.push(i * 10)
+    }
+    println(hv.len)
+    println(sum_for(hv))
+    let sub = hv[1..4]
+    println(sum_for(sub))
+    let popped = hv.pop()
+    println(popped)
+    hv.free()
+    0
+}

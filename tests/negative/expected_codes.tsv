@@ -26,3 +26,11 @@ tc_sealed_calls_safe.mtr	E_TIER_VIOLATION
 tc_undefined_var.mtr	E_UNDEFINED_VAR
 tc_unknown_fn.mtr	E_UNKNOWN_FN
 unproved_bounds.mtr	E_BOUNDS_UNPROVED
+v04_arg_type_mismatch.mtr	E_ARG_TYPE_MISMATCH
+v04_ct_for_secret_bound.mtr	E_CT_SECRET_LOOP
+v04_missing_struct_field.mtr	E_MISSING_FIELD
+v04_no_alloc_vec_new.mtr	E_ALLOC_IN_NO_ALLOC
+v04_non_exhaustive_match.mtr	E_NON_EXHAUSTIVE_MATCH
+v04_sealed_calls_extern_c.mtr	E_TIER_VIOLATION
+v04_unknown_struct_field.mtr	E_UNKNOWN_FIELD
+v04_unproved_slice_range.mtr	E_BOUNDS_UNPROVED
