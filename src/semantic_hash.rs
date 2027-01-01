@@ -140,6 +140,34 @@ fn hash_expr(e: &Expr, scope: &mut HashMap<String, usize>, next: &mut usize, h: 
             hash_expr(cond, scope, next, h);
             hash_block(body, scope, next, h);
         }
+        Expr::ForRange { var, start, end, body, .. } => {
+            h.update(&[0xD0]);
+            hash_expr(start, scope, next, h);
+            hash_expr(end, scope, next, h);
+            let old = scope.insert(var.clone(), *next);
+            *next += 1;
+            hash_block(body, scope, next, h);
+            if let Some(o) = old { scope.insert(var.clone(), o); } else { scope.remove(var); }
+        }
+        Expr::Float(s, _) => h.update_framed(0xD1, s.as_bytes()),
+        Expr::StructLit { name, fields, .. } => {
+            h.update_framed(0xD2, name.as_bytes());
+            for (fnm, fv) in fields {
+                h.update_framed(0xD3, fnm.as_bytes());
+                hash_expr(fv, scope, next, h);
+            }
+        }
+        Expr::EnumVariant { enum_name, variant, payload, .. } => {
+            h.update_framed(0xD4, enum_name.as_deref().unwrap_or("").as_bytes());
+            h.update_framed(0xD5, variant.as_bytes());
+            if let Some(p) = payload { hash_expr(p, scope, next, h); }
+        }
+        Expr::SliceRange { obj, start, end, .. } => {
+            h.update(&[0xD6]);
+            hash_expr(obj, scope, next, h);
+            hash_expr(start, scope, next, h);
+            hash_expr(end, scope, next, h);
+        }
         _ => h.update(&[0xDF]),
     }
 }

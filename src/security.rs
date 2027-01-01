@@ -168,6 +168,21 @@ fn check_expr(
             check_expr(cond, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
             check_blk(body, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
         }
+        Expr::ForRange { start, end, body, span, .. } => {
+            if is_ct {
+                if let Some(sec) = expr_uses_secret(start, secrets).or_else(|| expr_uses_secret(end, secrets)) {
+                    diags.push(Diagnostic::err(
+                        "E_CT_SECRET_LOOP",
+                        "security",
+                        format!("constant_time function '{}' uses Secret bound '{}' in for-range loop", fn_name, sec),
+                        *span,
+                    ));
+                }
+            }
+            check_expr(start, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+            check_expr(end, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+            check_blk(body, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+        }
         Expr::Index { obj, idx, span } => {
             if is_ct {
                 if let Some(sec) = expr_uses_secret(idx, secrets) {
@@ -194,7 +209,56 @@ fn check_expr(
             check_expr(obj, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
             check_expr(idx, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
         }
+        Expr::SliceRange { obj, start, end, span } => {
+            if is_ct {
+                if let Some(sec) = expr_uses_secret(start, secrets).or_else(|| expr_uses_secret(end, secrets)) {
+                    diags.push(Diagnostic::err(
+                        "E_CT_SECRET_INDEX",
+                        "security",
+                        format!("constant_time function '{}' slices memory using Secret bound '{}'", fn_name, sec),
+                        *span,
+                    ));
+                }
+            }
+            check_expr(obj, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+            check_expr(start, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+            check_expr(end, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, fe) in fields {
+                check_expr(fe, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+            }
+        }
+        Expr::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                check_expr(p, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+            }
+        }
+        Expr::Match { scrutinee, arms, span } => {
+            if is_ct {
+                if let Some(sec) = expr_uses_secret(scrutinee, secrets) {
+                    diags.push(Diagnostic::err(
+                        "E_CT_SECRET_BRANCH",
+                        "security",
+                        format!("constant_time function '{}' matches on Secret value '{}'", fn_name, sec),
+                        *span,
+                    ));
+                }
+            }
+            check_expr(scrutinee, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+            for a in arms {
+                check_expr(&a.body, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
+            }
+        }
         Expr::Call { callee, args, span } => {
+            if is_no_alloc && (callee == "vec_new" || callee == "vec_new_f64" || callee == "vec_push" || callee == "vec_push_f64") {
+                diags.push(Diagnostic::err(
+                    "E_ALLOC_IN_NO_ALLOC",
+                    "security",
+                    format!("function '{}' is @no_alloc and cannot call heap-allocating '{}'", fn_name, callee),
+                    *span,
+                ));
+            }
             if callee == "brand_get" && args.len() == 2 {
                 if let (Expr::Var(arr, _), Expr::Var(iv, _)) = (&args[0].expr, &args[1].expr) {
                     if let Some(origin_region) = brands.get(iv) {
@@ -213,7 +277,15 @@ fn check_expr(
                 check_expr(&a.expr, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
             }
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, method, args, span } => {
+            if is_no_alloc && method == "push" {
+                diags.push(Diagnostic::err(
+                    "E_ALLOC_IN_NO_ALLOC",
+                    "security",
+                    format!("function '{}' is @no_alloc and cannot call heap-growing '.push()'", fn_name),
+                    *span,
+                ));
+            }
             check_expr(receiver, fn_name, is_ct, is_no_alloc, secrets, brands, diags);
             for a in args {
                 check_expr(&a.expr, fn_name, is_ct, is_no_alloc, secrets, brands, diags);

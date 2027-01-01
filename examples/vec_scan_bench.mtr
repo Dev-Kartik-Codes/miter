@@ -1,0 +1,25 @@
+// Heap Vec<i64> + for-range bounds-elided scan benchmark (5M elements, 10 passes)
+
+@tier(sealed)
+@overflow(wrap)
+total fn sum_slice(xs: [i64]) -> i64 {
+    let mut acc = 0
+    for i in 0..xs.len {
+        acc = acc + xs[i]
+    }
+    acc
+}
+
+fn main() -> i64 needs { Stdio } {
+    let mut v: Vec<i64> = vec_new()
+    for i in 0..5000000 {
+        v.push((i * 3 + 1) & 1023)
+    }
+    let mut total_s = 0
+    for pass in 0..10 {
+        total_s = total_s + sum_slice(v)
+    }
+    println(total_s)
+    v.free()
+    0
+}

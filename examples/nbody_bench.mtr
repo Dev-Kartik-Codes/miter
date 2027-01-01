@@ -1,0 +1,39 @@
+// Multi-feature FP + struct + for-range physics kernel benchmark
+// Compiles cleanly under @tier(sealed) total fn with zero integer overflow warnings.
+
+struct Body {
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+}
+
+@tier(sealed)
+total fn orbit_energy(steps: i64) -> f64
+    requires { steps >= 0 }
+{
+    let mut b = Body { x: 1.0, y: 0.0, z: 0.25, vx: 0.0, vy: 0.9, vz: 0.1 }
+    let dt = 0.001
+    let eps = 0.01
+    for i in 0..steps {
+        let r2 = b.x * b.x + b.y * b.y + b.z * b.z + eps
+        let r = sqrt(r2)
+        let inv_r3 = 1.0 / (r2 * r)
+        b.vx = b.vx - b.x * inv_r3 * dt
+        b.vy = b.vy - b.y * inv_r3 * dt
+        b.vz = b.vz - b.z * inv_r3 * dt
+        b.x = b.x + b.vx * dt
+        b.y = b.y + b.vy * dt
+        b.z = b.z + b.vz * dt
+    }
+    let v2 = b.vx * b.vx + b.vy * b.vy + b.vz * b.vz
+    let r = sqrt(b.x * b.x + b.y * b.y + b.z * b.z + eps)
+    0.5 * v2 - 1.0 / r
+}
+
+fn main() -> i64 needs { Stdio } {
+    println(orbit_energy(20000000))
+    0
+}

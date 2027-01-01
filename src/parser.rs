@@ -67,20 +67,45 @@ impl Parser {
     }
 
     pub fn parse_program(&mut self) -> Result<Program, ParseError> {
+        let mut imports = Vec::new();
         let mut consts = Vec::new();
         let mut structs = Vec::new();
         let mut enums = Vec::new();
         let mut services = Vec::new();
+        let mut externs = Vec::new();
         let mut funcs = Vec::new();
 
         self.skip_newlines();
         while !matches!(self.peek().kind, TokenKind::Eof) {
+            if matches!(self.peek().kind, TokenKind::Import) {
+                self.advance();
+                let tok = self.advance();
+                match tok.kind {
+                    TokenKind::Str(p) => imports.push(p),
+                    other => {
+                        return Err(ParseError {
+                            message: format!("expected import path string, found {:?}", other),
+                            span: tok.span,
+                        });
+                    }
+                }
+                self.skip_newlines();
+                continue;
+            }
+            if matches!(self.peek().kind, TokenKind::Extern) {
+                externs.push(self.parse_extern_fn()?);
+                self.skip_newlines();
+                continue;
+            }
+
             let mut tier = VerifyTier::Safe;
             let mut is_pure = false;
             let mut is_total = false;
             let mut is_constant_time = false;
             let mut is_no_alloc = false;
             let mut overflow_wrap = false;
+            let mut is_test = false;
+            let mut is_property = false;
 
             while matches!(self.peek().kind, TokenKind::At | TokenKind::Hash) {
                 let is_hash = matches!(self.peek().kind, TokenKind::Hash);
@@ -134,6 +159,8 @@ impl Parser {
                     }
                     "constant_time" => is_constant_time = true,
                     "no_alloc" => is_no_alloc = true,
+                    "test" => is_test = true,
+                    "property" => is_property = true,
                     _ => {
                         return Err(ParseError {
                             message: format!("unknown attribute '{}'", attr),
@@ -162,7 +189,7 @@ impl Parser {
                 TokenKind::Struct => structs.push(self.parse_struct()?),
                 TokenKind::Enum => enums.push(self.parse_enum()?),
                 TokenKind::Service => services.push(self.parse_service()?),
-                TokenKind::Fn => funcs.push(self.parse_fn(tier, is_pure, is_total, is_constant_time, is_no_alloc, overflow_wrap)?),
+                TokenKind::Fn => funcs.push(self.parse_fn(tier, is_pure, is_total, is_constant_time, is_no_alloc, overflow_wrap, is_test, is_property)?),
                 other => {
                     return Err(ParseError {
                         message: format!("unexpected top-level token {:?}", other),
@@ -174,12 +201,49 @@ impl Parser {
         }
 
         Ok(Program {
+            imports,
             consts,
             structs,
             enums,
             services,
+            externs,
             funcs,
         })
+    }
+
+    fn parse_extern_fn(&mut self) -> Result<ExternFnDecl, ParseError> {
+        let sp = self.expect(&TokenKind::Extern)?.span;
+        if let TokenKind::Str(abi) = self.peek().kind.clone() {
+            if abi != "C" {
+                return Err(ParseError {
+                    message: format!("unsupported extern ABI '{}', expected \"C\"", abi),
+                    span: self.peek().span,
+                });
+            }
+            self.advance();
+        }
+        self.expect(&TokenKind::Fn)?;
+        let (name, _) = self.expect_ident()?;
+        self.expect(&TokenKind::LParen)?;
+        let mut params = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            let psp = self.peek().span;
+            let (pname, _) = self.expect_ident()?;
+            self.expect(&TokenKind::Colon)?;
+            let pty = self.parse_type()?;
+            params.push(Param { mode: ParamMode::Read, name: pname, ty: pty, span: psp });
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.advance();
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        let ret = if matches!(self.peek().kind, TokenKind::Arrow) {
+            self.advance();
+            self.parse_type()?
+        } else {
+            TypeExpr::Unit
+        };
+        Ok(ExternFnDecl { name, params, ret, span: sp })
     }
 
     fn parse_const(&mut self) -> Result<ConstDecl, ParseError> {
@@ -235,16 +299,15 @@ impl Parser {
         let mut variants = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             let (vname, _) = self.expect_ident()?;
-            let mut has_payload = false;
+            let mut payload_ty = None;
             if matches!(self.peek().kind, TokenKind::LParen) {
                 self.advance();
                 if !matches!(self.peek().kind, TokenKind::RParen) {
-                    let _ = self.parse_type()?;
-                    has_payload = true;
+                    payload_ty = Some(self.parse_type()?);
                 }
                 self.expect(&TokenKind::RParen)?;
             }
-            variants.push((vname, has_payload));
+            variants.push((vname, payload_ty));
             if matches!(self.peek().kind, TokenKind::Comma) {
                 self.advance();
             }
@@ -290,6 +353,7 @@ impl Parser {
                 match s.as_str() {
                     "i64" => Ok(TypeExpr::I64),
                     "u64" => Ok(TypeExpr::U64),
+                    "f64" => Ok(TypeExpr::F64),
                     "bool" => Ok(TypeExpr::Bool),
                     "str" => Ok(TypeExpr::Str),
                     "Vec" => {
@@ -357,6 +421,7 @@ impl Parser {
         Ok(names)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_fn(
         &mut self,
         tier: VerifyTier,
@@ -365,6 +430,8 @@ impl Parser {
         is_constant_time: bool,
         is_no_alloc: bool,
         overflow_wrap: bool,
+        is_test: bool,
+        is_property: bool,
     ) -> Result<FnDecl, ParseError> {
         let sp = self.expect(&TokenKind::Fn)?.span;
         let (name, _) = self.expect_ident()?;
@@ -440,6 +507,8 @@ impl Parser {
             is_constant_time,
             is_no_alloc,
             overflow_wrap,
+            is_test,
+            is_property,
             params,
             ret,
             needs,
@@ -681,13 +750,25 @@ impl Parser {
             match self.peek().kind.clone() {
                 TokenKind::LBracket => {
                     self.advance();
-                    let idx = self.parse_expr()?;
-                    self.expect(&TokenKind::RBracket)?;
-                    expr = Expr::Index {
-                        obj: Box::new(expr),
-                        idx: Box::new(idx),
-                        span: sp,
-                    };
+                    let first = self.parse_expr()?;
+                    if matches!(self.peek().kind, TokenKind::DotDot) {
+                        self.advance();
+                        let end = self.parse_expr()?;
+                        self.expect(&TokenKind::RBracket)?;
+                        expr = Expr::SliceRange {
+                            obj: Box::new(expr),
+                            start: Box::new(first),
+                            end: Box::new(end),
+                            span: sp,
+                        };
+                    } else {
+                        self.expect(&TokenKind::RBracket)?;
+                        expr = Expr::Index {
+                            obj: Box::new(expr),
+                            idx: Box::new(first),
+                            span: sp,
+                        };
+                    }
                 }
                 TokenKind::Dot => {
                     self.advance();
@@ -728,6 +809,10 @@ impl Parser {
             TokenKind::Int(n) => {
                 self.advance();
                 Ok(Expr::Int(n, tok.span))
+            }
+            TokenKind::Float(s) => {
+                self.advance();
+                Ok(Expr::Float(s, tok.span))
             }
             TokenKind::True => {
                 self.advance();
@@ -801,6 +886,23 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            TokenKind::For => {
+                self.advance();
+                let (var, _) = self.expect_ident()?;
+                self.expect(&TokenKind::In)?;
+                let start = self.parse_expr()?;
+                self.expect(&TokenKind::DotDot)?;
+                let end = self.parse_expr()?;
+                self.skip_newlines();
+                let body = self.parse_block()?;
+                Ok(Expr::ForRange {
+                    var,
+                    start: Box::new(start),
+                    end: Box::new(end),
+                    body,
+                    span: tok.span,
+                })
+            }
             TokenKind::Match => {
                 self.advance();
                 let scrutinee = self.parse_expr()?;
@@ -843,6 +945,58 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.advance();
+                // Enum::Variant or Enum::Variant(payload)
+                if matches!(self.peek().kind, TokenKind::ColonColon) {
+                    self.advance();
+                    let (vname, _) = self.expect_ident()?;
+                    let payload = if matches!(self.peek().kind, TokenKind::LParen) {
+                        self.advance();
+                        let p = self.parse_expr()?;
+                        self.expect(&TokenKind::RParen)?;
+                        Some(Box::new(p))
+                    } else {
+                        None
+                    };
+                    return Ok(Expr::EnumVariant {
+                        enum_name: Some(name),
+                        variant: vname,
+                        payload,
+                        span: tok.span,
+                    });
+                }
+                // Struct literal: `Point { x: 1.0, y: 2.0 }` (uppercase name + `{` with `}` or `ident :`)
+                if name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+                    && matches!(self.peek().kind, TokenKind::LBrace)
+                {
+                    let mut look = 1;
+                    while matches!(self.peek_at(look).kind, TokenKind::Newline) {
+                        look += 1;
+                    }
+                    let is_struct_lit = matches!(self.peek_at(look).kind, TokenKind::RBrace)
+                        || (matches!(self.peek_at(look).kind, TokenKind::Ident(_))
+                            && matches!(self.peek_at(look + 1).kind, TokenKind::Colon));
+                    if is_struct_lit {
+                        self.advance();
+                        self.skip_newlines();
+                        let mut fields = Vec::new();
+                        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                            let (fname, _) = self.expect_ident()?;
+                            self.expect(&TokenKind::Colon)?;
+                            let fval = self.parse_expr()?;
+                            fields.push((fname, fval));
+                            if matches!(self.peek().kind, TokenKind::Comma) {
+                                self.advance();
+                            }
+                            self.skip_newlines();
+                        }
+                        self.expect(&TokenKind::RBrace)?;
+                        return Ok(Expr::StructLit {
+                            name,
+                            fields,
+                            span: tok.span,
+                        });
+                    }
+                }
                 let mut full_name = name;
                 while matches!(self.peek().kind, TokenKind::Dot)
                     && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
@@ -904,13 +1058,29 @@ impl Parser {
                 self.advance();
                 Ok(Pattern::IntLit(n))
             }
+            TokenKind::Minus => {
+                self.advance();
+                if let TokenKind::Int(n) = self.advance().kind {
+                    Ok(Pattern::IntLit(-n))
+                } else {
+                    Err(ParseError { message: "expected integer after '-' in pattern".into(), span: tok.span })
+                }
+            }
+            TokenKind::True => {
+                self.advance();
+                Ok(Pattern::BoolLit(true))
+            }
+            TokenKind::False => {
+                self.advance();
+                Ok(Pattern::BoolLit(false))
+            }
             TokenKind::Ident(s) if s == "_" => {
                 self.advance();
                 Ok(Pattern::Wildcard)
             }
             TokenKind::Ident(s) => {
                 self.advance();
-                if matches!(self.peek().kind, TokenKind::Dot) {
+                if matches!(self.peek().kind, TokenKind::ColonColon | TokenKind::Dot) {
                     self.advance();
                     let (vname, _) = self.expect_ident()?;
                     let binding = if matches!(self.peek().kind, TokenKind::LParen) {

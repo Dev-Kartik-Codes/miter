@@ -1,0 +1,13 @@
+// v0.4 regression: non-exhaustive match on enum MUST FAIL
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+fn code(c: Color) -> i64 {
+    match c {
+        Color::Red => 1,
+        Color::Green => 2,
+    }
+}

@@ -519,6 +519,46 @@ fn check_expr_own(
             check_block_own(body, fn_name, summaries, state, active_loans, true, &mut loop_outers, diags);
             HashSet::new()
         }
+        Expr::ForRange { var, start, end, body, .. } => {
+            let _ = check_expr_own(start, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            let _ = check_expr_own(end, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            let mut loop_outers = outer_bindings.clone();
+            for k in state.keys() {
+                loop_outers.insert(k.clone());
+            }
+            state.insert(var.clone(), BindingState {
+                mode: ParamMode::Read,
+                is_copy: true,
+                is_local: true,
+                moved: false,
+                origins: HashSet::new(),
+                stored_into_sink: false,
+            });
+            check_block_own(body, fn_name, summaries, state, active_loans, true, &mut loop_outers, diags);
+            state.remove(var);
+            HashSet::new()
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, fe) in fields {
+                let _ = check_expr_own(fe, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            }
+            HashSet::new()
+        }
+        Expr::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                let _ = check_expr_own(p, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            }
+            HashSet::new()
+        }
+        Expr::SliceRange { obj, start, end, .. } => {
+            let _ = check_expr_own(start, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            let _ = check_expr_own(end, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            let mut origins = check_expr_own(obj, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
+            if let Expr::Var(name, _) = obj.as_ref() {
+                origins.insert(name.clone());
+            }
+            origins
+        }
         Expr::Match { scrutinee, arms, .. } => {
             let _ = check_expr_own(scrutinee, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             for arm in arms {
@@ -539,7 +579,7 @@ fn check_expr_own(
             check_block_own(b, fn_name, summaries, state, active_loans, in_loop, outer_bindings, diags);
             HashSet::new()
         }
-        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => HashSet::new(),
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => HashSet::new(),
     }
 }
 
@@ -601,7 +641,7 @@ fn consume_into_sink(
 
 fn is_obviously_copy(expr: &Expr, state: &HashMap<String, BindingState>) -> bool {
     match expr {
-        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Len { .. } | Expr::Bin { .. } | Expr::Un { .. } => true,
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Len { .. } | Expr::Bin { .. } | Expr::Un { .. } => true,
         Expr::Var(n, _) => state.get(n).map(|s| s.is_copy).unwrap_or(false),
         Expr::Index { .. } => false,
         _ => false,
@@ -641,6 +681,17 @@ fn collect_expr_vars(e: &Expr, out: &mut HashSet<String>) {
             collect_expr_vars(obj, out);
             collect_expr_vars(idx, out);
         }
+        Expr::SliceRange { obj, start, end, .. } => {
+            collect_expr_vars(obj, out);
+            collect_expr_vars(start, out);
+            collect_expr_vars(end, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, fe) in fields { collect_expr_vars(fe, out); }
+        }
+        Expr::EnumVariant { payload, .. } => {
+            if let Some(p) = payload { collect_expr_vars(p, out); }
+        }
         Expr::Bin { left, right, .. } => {
             collect_expr_vars(left, out);
             collect_expr_vars(right, out);
@@ -666,6 +717,11 @@ fn collect_expr_vars(e: &Expr, out: &mut HashSet<String>) {
             collect_expr_vars(cond, out);
             out.extend(collect_used_vars_after(&body.stmts, body.tail.as_deref()));
         }
+        Expr::ForRange { start, end, body, .. } => {
+            collect_expr_vars(start, out);
+            collect_expr_vars(end, out);
+            out.extend(collect_used_vars_after(&body.stmts, body.tail.as_deref()));
+        }
         Expr::Match { scrutinee, arms, .. } => {
             collect_expr_vars(scrutinee, out);
             for a in arms { collect_expr_vars(&a.body, out); }
@@ -679,6 +735,6 @@ fn collect_expr_vars(e: &Expr, out: &mut HashSet<String>) {
         Expr::Block(b, _) => {
             out.extend(collect_used_vars_after(&b.stmts, b.tail.as_deref()));
         }
-        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => {}
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => {}
     }
 }

@@ -1,0 +1,24 @@
+// Miter v0.4.0 standard math module (imported via `import "../std/math.mtr"`)
+
+@tier(sealed)
+total fn abs_i64(x: i64) -> i64
+    requires { x > -9223372036854775807 && x <= 9223372036854775807 }
+    ensures { result >= 0 }
+{
+    if x < 0 { 0 - x } else { x }
+}
+
+@tier(sealed)
+total fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+@tier(sealed)
+total fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+@tier(sealed)
+total fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else { if x > hi { hi } else { x } }
+}

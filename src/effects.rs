@@ -51,6 +51,15 @@ pub fn check_effects(prog: &Program) -> Vec<Diagnostic> {
             fails: ["IoError".into()].into_iter().collect(),
         },
     );
+    for ex in &prog.externs {
+        sigs.insert(
+            ex.name.clone(),
+            FnEffects {
+                needs: ["UnsafeFFI".into()].into_iter().collect(),
+                fails: HashSet::new(),
+            },
+        );
+    }
 
     for f in &prog.funcs {
         let declared_needs: HashSet<String> = f.needs.iter().cloned().collect();
@@ -310,6 +319,26 @@ fn check_expr_fx(
             check_expr_fx(cond, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
             check_block_fx(body, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
         }
+        Expr::ForRange { start, end, body, .. } => {
+            check_expr_fx(start, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
+            check_expr_fx(end, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
+            check_block_fx(body, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
+        }
+        Expr::SliceRange { obj, start, end, .. } => {
+            check_expr_fx(obj, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
+            check_expr_fx(start, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
+            check_expr_fx(end, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, fe) in fields {
+                check_expr_fx(fe, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
+            }
+        }
+        Expr::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                check_expr_fx(p, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
+            }
+        }
         Expr::Match { scrutinee, arms, .. } => {
             check_expr_fx(scrutinee, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
             for arm in arms {
@@ -340,6 +369,6 @@ fn check_expr_fx(
         Expr::Block(b, _) => {
             check_block_fx(b, fn_name, is_pure, is_total, declared_needs, declared_fails, provided, sigs, diags);
         }
-        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) | Expr::Var(_, _) => {}
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) | Expr::Var(_, _) => {}
     }
 }

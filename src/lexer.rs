@@ -28,6 +28,10 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    For,
+    In,
+    Import,
+    Extern,
     Return,
     Fail,
     Try,
@@ -46,6 +50,7 @@ pub enum TokenKind {
     // Identifiers & literals
     Ident(String),
     Int(i128),
+    Float(String),
     Str(String),
     // Punctuation & operators
     LParen,
@@ -56,6 +61,7 @@ pub enum TokenKind {
     RBracket,
     Comma,
     Colon,
+    ColonColon,
     Dot,
     DotDot,
     Arrow,
@@ -182,9 +188,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             tokens.push(Token { kind: TokenKind::Str(s), span });
             continue;
         }
-        // Integer literal
+        // Integer or Floating-point literal (careful: `0..10` must NOT lex as float!)
         if c.is_ascii_digit() {
             let mut s = String::new();
+            let mut is_float = false;
             while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
                 if chars[i] != '_' {
                     s.push(chars[i]);
@@ -192,11 +199,44 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 i += 1;
                 col += 1;
             }
-            let val = s.parse::<i128>().map_err(|_| LexError {
-                message: format!("invalid integer literal '{}'", s),
-                span,
-            })?;
-            tokens.push(Token { kind: TokenKind::Int(val), span });
+            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                is_float = true;
+                s.push('.');
+                i += 1;
+                col += 1;
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    if chars[i] != '_' {
+                        s.push(chars[i]);
+                    }
+                    i += 1;
+                    col += 1;
+                }
+            }
+            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                is_float = true;
+                s.push(chars[i]);
+                i += 1;
+                col += 1;
+                if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                    s.push(chars[i]);
+                    i += 1;
+                    col += 1;
+                }
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    s.push(chars[i]);
+                    i += 1;
+                    col += 1;
+                }
+            }
+            if is_float {
+                tokens.push(Token { kind: TokenKind::Float(s), span });
+            } else {
+                let val = s.parse::<i128>().map_err(|_| LexError {
+                    message: format!("invalid integer literal '{}'", s),
+                    span,
+                })?;
+                tokens.push(Token { kind: TokenKind::Int(val), span });
+            }
             continue;
         }
         // Identifier or keyword
@@ -221,6 +261,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
+                "for" => TokenKind::For,
+                "in" => TokenKind::In,
+                "import" => TokenKind::Import,
+                "extern" => TokenKind::Extern,
                 "return" => TokenKind::Return,
                 "fail" => TokenKind::Fail,
                 "try" => TokenKind::Try,
@@ -255,6 +299,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             ('&', Some('&')) => Some(TokenKind::AmpAmp),
             ('|', Some('|')) => Some(TokenKind::PipePipe),
             ('.', Some('.')) => Some(TokenKind::DotDot),
+            (':', Some(':')) => Some(TokenKind::ColonColon),
             _ => None,
         };
         if let Some(tk) = two {

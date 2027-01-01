@@ -27,6 +27,10 @@ pub struct FactState {
     pub lt_facts: HashSet<(String, String)>,
     pub le_facts: HashSet<(String, String)>,
     pub len_aliases: HashMap<String, String>,
+    pub f64_vars: HashSet<String>,
+    pub var_struct: HashMap<String, String>,
+    pub struct_f64_fields: HashSet<(String, String)>,
+    pub enum_f64_variants: HashSet<(String, String)>,
 }
 
 impl FactState {
@@ -105,12 +109,12 @@ impl FactState {
                         self.refine_le_const(&b, a_hi);
                         self.le_facts.insert((b, a));
                     }
-                    (BinOp::Lt, Some(a), None, _, Expr::Int(c, _)) => self.refine_lt_const(&a, *c),
-                    (BinOp::Le, Some(a), None, _, Expr::Int(c, _)) => self.refine_le_const(&a, *c),
-                    (BinOp::Gt, Some(a), None, _, Expr::Int(c, _)) => self.refine_gt_const(&a, *c),
-                    (BinOp::Ge, Some(a), None, _, Expr::Int(c, _)) => self.refine_ge_const(&a, *c),
-                    (BinOp::Eq, Some(a), None, _, Expr::Int(c, _)) => {
-                        self.intervals.insert(a, Interval::exact(*c));
+                    (BinOp::Lt, Some(a), None, _, _) if const_int_val(right).is_some() => self.refine_lt_const(&a, const_int_val(right).unwrap()),
+                    (BinOp::Le, Some(a), None, _, _) if const_int_val(right).is_some() => self.refine_le_const(&a, const_int_val(right).unwrap()),
+                    (BinOp::Gt, Some(a), None, _, _) if const_int_val(right).is_some() => self.refine_gt_const(&a, const_int_val(right).unwrap()),
+                    (BinOp::Ge, Some(a), None, _, _) if const_int_val(right).is_some() => self.refine_ge_const(&a, const_int_val(right).unwrap()),
+                    (BinOp::Eq, Some(a), None, _, _) if const_int_val(right).is_some() => {
+                        self.intervals.insert(a, Interval::exact(const_int_val(right).unwrap()));
                     }
                     _ => {}
                 }
@@ -173,6 +177,19 @@ impl FactState {
     fn eval_interval_exact(&self, e: &Expr) -> Interval {
         match e {
             Expr::Int(v, _) => Interval::exact(*v),
+            Expr::Un { op: UnOp::Neg, expr, .. } => {
+                let a = self.eval_interval_exact(expr);
+                Interval { lo: a.hi.saturating_neg(), hi: a.lo.saturating_neg() }
+            }
+            Expr::If { cond, then_blk, else_blk: Some(eb), .. } => {
+                let mut tf = self.clone();
+                tf.assume_expr(cond);
+                let mut ef = self.clone();
+                ef.assume_negated_expr(cond);
+                let ti = then_blk.tail.as_ref().map(|t| tf.eval_interval_exact(t)).unwrap_or(Interval::ANY_I64);
+                let ei = eb.tail.as_ref().map(|t| ef.eval_interval_exact(t)).unwrap_or(Interval::ANY_I64);
+                ti.join(ei)
+            }
             Expr::Var(n, _) => self.get_interval(n),
             Expr::Len { obj, .. } => {
                 if let Some(k) = expr_sym_key(obj) {
@@ -229,6 +246,20 @@ impl FactState {
         }
     }
 
+    fn assume_negated_expr(&mut self, e: &Expr) {
+        if let Expr::Bin { op, left, right, .. } = e {
+            if let (Some(a), Some(c)) = (expr_sym_key(left), const_int_val(right)) {
+                match op {
+                    BinOp::Lt => self.refine_ge_const(&a, c),
+                    BinOp::Le => self.refine_gt_const(&a, c),
+                    BinOp::Gt => self.refine_le_const(&a, c),
+                    BinOp::Ge => self.refine_lt_const(&a, c),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn invalidate_var(&mut self, var: &str) {
         self.intervals.remove(var);
         self.lt_facts.retain(|(a, b)| a != var && b != var);
@@ -253,6 +284,17 @@ impl FactState {
     }
 }
 
+fn const_int_val(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::Int(v, _) => Some(*v),
+        Expr::Un { op: UnOp::Neg, expr, .. } => match expr.as_ref() {
+            Expr::Int(v, _) => Some(-*v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn expr_sym_key(e: &Expr) -> Option<String> {
     match e {
         Expr::Var(n, _) => Some(n.clone()),
@@ -274,20 +316,67 @@ pub struct ProofCert {
     pub total_index_sites: usize,
     pub proved_ensures: usize,
     pub fn_tiers: HashMap<String, VerifyTier>,
+    /// Deterministic proof obligations + i128 interval witnesses for standalone `miter-kernel`!
+    pub witnesses: Vec<String>,
+}
+
+fn is_float_expr(e: &Expr, facts: &FactState) -> bool {
+    match e {
+        Expr::Float(_, _) => true,
+        Expr::Var(n, _) => facts.f64_vars.contains(n),
+        Expr::Field { obj, field, .. } => {
+            if let Expr::Var(v, _) = obj.as_ref() {
+                if let Some(sn) = facts.var_struct.get(v) {
+                    return facts.struct_f64_fields.contains(&(sn.clone(), field.clone()));
+                }
+            }
+            false
+        }
+        Expr::Call { callee, .. } => matches!(callee.as_str(), "sqrt" | "fabs" | "sin" | "cos" | "floor"),
+        Expr::Un { expr, .. } | Expr::Move(expr, _) | Expr::View(expr, _) => is_float_expr(expr, facts),
+        Expr::Bin { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod, left, right, .. } => {
+            is_float_expr(left, facts) || is_float_expr(right, facts)
+        }
+        _ => false,
+    }
 }
 
 pub fn prove_program(prog: &Program) -> (ProofCert, Vec<Diagnostic>) {
     let mut cert = ProofCert::default();
     let mut diags = Vec::new();
+    let mut struct_f64_fields: HashSet<(String, String)> = HashSet::new();
+    for s in &prog.structs {
+        for fld in &s.fields {
+            if fld.ty.is_f64() {
+                struct_f64_fields.insert((s.name.clone(), fld.name.clone()));
+            }
+        }
+    }
+    let mut enum_f64_variants: HashSet<(String, String)> = HashSet::new();
+    for e in &prog.enums {
+        for (vn, pt) in &e.variants {
+            if pt.as_ref().map(|t| t.is_f64()).unwrap_or(false) {
+                enum_f64_variants.insert((e.name.clone(), vn.clone()));
+            }
+        }
+    }
 
     for f in &prog.funcs {
         let mut facts = FactState::default();
+        facts.struct_f64_fields = struct_f64_fields.clone();
+        facts.enum_f64_variants = enum_f64_variants.clone();
         for c in &prog.consts {
             facts.intervals.insert(c.name.clone(), Interval::exact(c.value));
         }
         for p in &f.params {
             if matches!(p.ty, TypeExpr::Slice(_) | TypeExpr::Vec(_)) {
                 facts.intervals.insert(format!("{}.len", p.name), Interval::NON_NEG);
+            }
+            if p.ty.is_f64() {
+                facts.f64_vars.insert(p.name.clone());
+            }
+            if let TypeExpr::Named(sn) = &p.ty {
+                facts.var_struct.insert(p.name.clone(), sn.clone());
             }
         }
         for req in &f.requires {
@@ -427,6 +516,26 @@ fn collect_assigned_vars_expr(e: &Expr, out: &mut HashSet<String>) {
         Expr::While { cond, body, .. } => {
             collect_assigned_vars_expr(cond, out);
             collect_assigned_vars(body, out);
+        }
+        Expr::ForRange { start, end, body, .. } => {
+            collect_assigned_vars_expr(start, out);
+            collect_assigned_vars_expr(end, out);
+            collect_assigned_vars(body, out);
+        }
+        Expr::SliceRange { obj, start, end, .. } => {
+            collect_assigned_vars_expr(obj, out);
+            collect_assigned_vars_expr(start, out);
+            collect_assigned_vars_expr(end, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, fe) in fields { collect_assigned_vars_expr(fe, out); }
+        }
+        Expr::EnumVariant { payload, .. } => {
+            if let Some(p) = payload { collect_assigned_vars_expr(p, out); }
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_assigned_vars_expr(scrutinee, out);
+            for a in arms { collect_assigned_vars_expr(&a.body, out); }
         }
         Expr::Block(b, _) => collect_assigned_vars(b, out),
         Expr::Try { body, catch_body, .. } => {
@@ -646,8 +755,18 @@ fn check_block_prove<'a>(
 ) -> Option<&'a Expr> {
     for stmt in &blk.stmts {
         match stmt {
-            Stmt::Let { name, value, .. } => {
+            Stmt::Let { name, ty, value, .. } => {
                 check_expr_prove(value, f, facts, cert, fn_had_wrap, diags);
+                if ty.as_ref().map(|t| t.is_f64()).unwrap_or(false) || is_float_expr(value, facts) {
+                    facts.f64_vars.insert(name.clone());
+                } else {
+                    facts.f64_vars.remove(name);
+                }
+                if let Some(TypeExpr::Named(sn)) = ty {
+                    facts.var_struct.insert(name.clone(), sn.clone());
+                } else if let Expr::StructLit { name: sn, .. } = value {
+                    facts.var_struct.insert(name.clone(), sn.clone());
+                }
                 if let Expr::Len { obj, .. } = value {
                     if let Some(arr) = expr_sym_key(obj) {
                         facts.len_aliases.insert(name.clone(), arr.clone());
@@ -739,6 +858,10 @@ fn check_index_site(
     cert.total_index_sites += 1;
     if facts.proves_index_safe(arr_key, idx) {
         cert.elided_bounds_checks.insert((span.line, span.col));
+        let iv = facts.eval_interval_exact(idx);
+        let lv = facts.intervals.get(&format!("{}.len", arr_key)).copied().unwrap_or(Interval::NON_NEG);
+        let sym = if expr_sym_key(idx).map(|k| facts.proves_lt(&k, &format!("{}.len", arr_key))).unwrap_or(false) { 1 } else { 0 };
+        cert.witnesses.push(format!("BOUNDS_OK {} {}:{} {} {} {} {}", f.name, span.line, span.col, iv.lo, iv.hi, lv.lo, sym));
     } else if f.tier >= VerifyTier::Sealed {
         diags.push(
             Diagnostic::err(
@@ -747,7 +870,7 @@ fn check_index_site(
                 format!("sealed function '{}' indexes '{}' without proving 0 <= index < {}.len", f.name, arr_key, arr_key),
                 span,
             )
-            .with_hint(format!("Guard with `if i < {}.len` / `while i < {}.len` or add `requires {{ i >= 0 && i < {}.len }}`.", arr_key, arr_key, arr_key)),
+            .with_hint(format!("Guard with `if i < {}.len` / `while i < {}.len` / `for i in 0..{}.len` or add `requires {{ i >= 0 && i < {}.len }}`.", arr_key, arr_key, arr_key, arr_key)),
         );
     }
 }
@@ -768,19 +891,54 @@ fn check_expr_prove(
                 check_index_site(&arr_key, idx, f, facts, cert, diags, *span);
             }
         }
+        Expr::SliceRange { obj, start, end, span } => {
+            check_expr_prove(obj, f, facts, cert, fn_had_wrap, diags);
+            check_expr_prove(start, f, facts, cert, fn_had_wrap, diags);
+            check_expr_prove(end, f, facts, cert, fn_had_wrap, diags);
+            if let Some(arr_key) = expr_sym_key(obj) {
+                cert.total_index_sites += 1;
+                let s_iv = facts.eval_interval_exact(start);
+                let e_iv = facts.eval_interval_exact(end);
+                let lo_ok = s_iv.lo >= 0;
+                let ord_ok = s_iv.hi <= e_iv.lo
+                    || matches!((expr_sym_key(start), expr_sym_key(end)), (Some(sk), Some(ek)) if facts.le_facts.contains(&(sk.clone(), ek.clone())));
+                let len_key = format!("{}.len", arr_key);
+                let hi_ok = e_iv.hi <= facts.intervals.get(&len_key).copied().unwrap_or(Interval::NON_NEG).lo
+                    || expr_sym_key(end).map(|ek| facts.le_facts.contains(&(ek, len_key.clone()))).unwrap_or(false);
+                if lo_ok && ord_ok && hi_ok {
+                    cert.elided_bounds_checks.insert((span.line, span.col));
+                } else if f.tier >= VerifyTier::Sealed {
+                    diags.push(Diagnostic::err(
+                        "E_BOUNDS_UNPROVED",
+                        "prover",
+                        format!("sealed function '{}' slices '{}' without proving 0 <= start <= end <= {}.len", f.name, arr_key, arr_key),
+                        *span,
+                    ));
+                }
+            }
+        }
         Expr::Bin { op: BinOp::Div | BinOp::Mod, left, right, span } => {
             check_expr_prove(left, f, facts, cert, fn_had_wrap, diags);
             check_expr_prove(right, f, facts, cert, fn_had_wrap, diags);
+            if is_float_expr(left, facts) || is_float_expr(right, facts) {
+                return;
+            }
             let liv = facts.eval_interval_exact(left);
             let riv = facts.eval_interval_exact(right);
             if liv.lo >= 0 && liv.fits_i64() {
                 cert.non_neg_lhs_sites.insert((span.line, span.col));
+                if let Expr::Int(k, _) = right.as_ref() {
+                    if *k > 1 && *k <= (1i128 << 62) && (*k & (*k - 1)) == 0 {
+                        cert.witnesses.push(format!("NON_NEG_MOD {} {}:{} {} {} {}", f.name, span.line, span.col, liv.lo, liv.hi, k));
+                    }
+                }
             }
             let nonzero = riv.lo > 0 || riv.hi < 0;
             // P0 fix (`exp2`): check INT64_MIN / -1 overflow trap!
             let no_min_neg1 = riv.lo > -1 || riv.hi < -1 || liv.lo > i64::MIN as i128;
             if nonzero && no_min_neg1 {
                 cert.proved_div_sites.insert((span.line, span.col));
+                cert.witnesses.push(format!("DIV_SAFE {} {}:{} {} {} {} {}", f.name, span.line, span.col, liv.lo, liv.hi, riv.lo, riv.hi));
             } else if !nonzero && f.tier >= VerifyTier::Sealed {
                 diags.push(Diagnostic::err(
                     "E_DIV_ZERO_UNPROVED",
@@ -803,9 +961,13 @@ fn check_expr_prove(
         Expr::Bin { op: BinOp::Add | BinOp::Sub | BinOp::Mul, left, right, span } => {
             check_expr_prove(left, f, facts, cert, fn_had_wrap, diags);
             check_expr_prove(right, f, facts, cert, fn_had_wrap, diags);
+            if is_float_expr(left, facts) || is_float_expr(right, facts) {
+                return;
+            }
             let iv = facts.eval_interval_exact(expr);
             if iv.fits_i64() {
                 cert.no_wrap_sites.insert((span.line, span.col));
+                cert.witnesses.push(format!("NO_WRAP {} {}:{} {} {}", f.name, span.line, span.col, iv.lo, iv.hi));
             } else {
                 *fn_had_wrap = true;
                 if f.tier >= VerifyTier::Sealed && !f.overflow_wrap {
@@ -834,10 +996,44 @@ fn check_expr_prove(
             tf.assume_expr(cond);
             let _ = check_block_prove(then_blk, f, &mut tf, cert, fn_had_wrap, diags);
             let mut ef = facts.clone();
+            ef.assume_negated_expr(cond);
             if let Some(eb) = else_blk {
                 let _ = check_block_prove(eb, f, &mut ef, cert, fn_had_wrap, diags);
             }
+            let f64_keep = facts.f64_vars.clone();
+            let vs_keep = facts.var_struct.clone();
+            let sf_keep = facts.struct_f64_fields.clone();
+            let efv_keep = facts.enum_f64_variants.clone();
             *facts = tf.join(&ef);
+            facts.f64_vars = f64_keep;
+            facts.var_struct = vs_keep;
+            facts.struct_f64_fields = sf_keep;
+            facts.enum_f64_variants = efv_keep;
+        }
+        Expr::ForRange { var, start, end, body, .. } => {
+            check_expr_prove(start, f, facts, cert, fn_had_wrap, diags);
+            check_expr_prove(end, f, facts, cert, fn_had_wrap, diags);
+            let s_iv = facts.eval_interval_exact(start);
+            let e_iv = facts.eval_interval_exact(end);
+            let mut mutated = HashSet::new();
+            collect_assigned_vars(body, &mut mutated);
+            let mut bf = facts.clone();
+            for v in &mutated {
+                bf.invalidate_var(v);
+            }
+            let hi = if e_iv.hi > i128::MIN { e_iv.hi - 1 } else { e_iv.hi };
+            bf.intervals.insert(var.clone(), Interval { lo: s_iv.lo, hi });
+            if let Some(ek) = expr_sym_key(end) {
+                bf.lt_facts.insert((var.clone(), ek.clone()));
+                bf.le_facts.insert((var.clone(), ek.clone()));
+                if let Some(arr) = bf.len_aliases.get(&ek).cloned() {
+                    bf.lt_facts.insert((var.clone(), format!("{}.len", arr)));
+                }
+            }
+            let _ = check_block_prove(body, f, &mut bf, cert, fn_had_wrap, diags);
+            for v in &mutated {
+                facts.invalidate_var(v);
+            }
         }
         Expr::While { cond, decreases, body, span } => {
             // P0 fix (`exp1`): total functions MUST prove loop termination!
@@ -939,6 +1135,28 @@ fn check_expr_prove(
                 if let Some((iv, _)) = cands.get(v) {
                     facts.intervals.insert(v.clone(), *iv);
                 }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, fe) in fields {
+                check_expr_prove(fe, f, facts, cert, fn_had_wrap, diags);
+            }
+        }
+        Expr::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                check_expr_prove(p, f, facts, cert, fn_had_wrap, diags);
+            }
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            check_expr_prove(scrutinee, f, facts, cert, fn_had_wrap, diags);
+            for a in arms {
+                let mut af = facts.clone();
+                if let Pattern::Variant { enum_name: Some(en), name, binding: Some(b) } = &a.pattern {
+                    if af.enum_f64_variants.contains(&(en.clone(), name.clone())) {
+                        af.f64_vars.insert(b.clone());
+                    }
+                }
+                check_expr_prove(&a.body, f, &mut af, cert, fn_had_wrap, diags);
             }
         }
         Expr::Call { args, .. } => {
