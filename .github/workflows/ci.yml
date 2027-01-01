@@ -64,6 +64,16 @@ jobs:
           test "$RC3" -eq 103
           rm -f /tmp/ci_div0.mtr /tmp/ci_divmin.mtr /tmp/ci_mod0.mtr
 
+      - name: Verify modular-ring deferral edge cases (0-trip loop & nested write)
+        run: |
+          printf '@tier(sealed)\n@overflow(wrap)\ntotal fn zt(n: i64) -> i64 requires { n >= 0 } {\n  let mut s = 500\n  let mut i = 0\n  while i < n {\n    s = (s * 13 + 5) & 255\n    i = i + 1\n  }\n  s\n}\nfn main() -> i64 needs { Stdio } { println(zt(0)); println(zt(3)); 0 }\n' > /tmp/ci_zt.mtr
+          ZT_OUT=$(./target/miterc run /tmp/ci_zt.mtr | tr '\n' ',')
+          test "$ZT_OUT" = "500,151,"
+          printf '@tier(safe)\nfn nw(n: i64) -> i64 {\n  let mut s = 7\n  let mut i = 0\n  while i < n {\n    s = (s * 13 + 5) & 255\n    if i == 2 { s = 999 }\n    i = i + 1\n  }\n  s\n}\nfn main() -> i64 needs { Stdio } { println(nw(3)); println(nw(4)); 0 }\n' > /tmp/ci_nw.mtr
+          NW_OUT=$(./target/miterc run /tmp/ci_nw.mtr | tr '\n' ',')
+          test "$NW_OUT" = "999,192,"
+          rm -f /tmp/ci_zt.mtr /tmp/ci_nw.mtr
+
       - name: Run all negative soundness, security & typechecker regression tests (exact error codes)
         run: |
           COUNT=0

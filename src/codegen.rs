@@ -237,10 +237,39 @@ fn emit_ring_u64(e: &Expr) -> String {
     }
 }
 
+fn is_pure_cond(e: &Expr) -> bool {
+    match e {
+        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Var(_, _) => true,
+        Expr::Len { obj, .. } => is_pure_cond(obj),
+        Expr::Bin { left, right, .. } => is_pure_cond(left) && is_pure_cond(right),
+        Expr::Un { expr, .. } | Expr::Move(expr, _) | Expr::View(expr, _) => is_pure_cond(expr),
+        _ => false,
+    }
+}
+
+fn expr_has_control_flow(e: &Expr) -> bool {
+    match e {
+        Expr::If { .. } | Expr::While { .. } | Expr::Block(_, _) | Expr::Try { .. } | Expr::Match { .. } => true,
+        Expr::Bin { left, right, .. } => expr_has_control_flow(left) || expr_has_control_flow(right),
+        Expr::Un { expr, .. } | Expr::Move(expr, _) | Expr::View(expr, _) | Expr::Len { obj: expr, .. } | Expr::Field { obj: expr, .. } => {
+            expr_has_control_flow(expr)
+        }
+        Expr::Index { obj, idx, .. } => expr_has_control_flow(obj) || expr_has_control_flow(idx),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_has_control_flow(&a.expr)),
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_has_control_flow(receiver) || args.iter().any(|a| expr_has_control_flow(&a.expr))
+        }
+        Expr::ArrayLit(es, _) => es.iter().any(expr_has_control_flow),
+        _ => false,
+    }
+}
+
 /// Sound modular-ring mask deferral: for variables updated exclusively via
 /// `v = ring_expr % 2^k` (proved non-negative!) or `v = ring_expr & (2^k - 1)`
 /// and never read outside same-modulus ring assignments inside the loop,
 /// defer `& (2^k - 1)` until loop exit (exact Z/2^64Z -> Z/2^kZ homomorphism, zero UB).
+/// Guards exit masks behind `if (cond) { do { ... } while (cond); ... }` so 0-trip loops
+/// preserve initial unmasked values verbatim.
 fn emit_while(
     out: &mut String,
     cond: &Expr,
@@ -256,14 +285,19 @@ fn emit_while(
     let mut ring_defs: HashMap<String, (usize, u64, &Expr)> = HashMap::new();
     let mut non_ring_vars: HashSet<String> = HashSet::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut shadowed_vars: HashSet<String> = HashSet::new();
 
     collect_vars_expr(cond, &mut non_ring_vars);
-    let mut can_analyze = !force_checked && body.tail.is_none();
+    let mut can_analyze = !force_checked && body.tail.is_none() && is_pure_cond(cond);
 
     if can_analyze {
         for (idx, s) in body.stmts.iter().enumerate() {
             match s {
                 Stmt::Assign { target: AssignTarget::Var(v), value, .. } => {
+                    if expr_has_control_flow(value) {
+                        can_analyze = false;
+                        break;
+                    }
                     *counts.entry(v.clone()).or_default() += 1;
                     let matched = match value {
                         Expr::Bin { op: BinOp::Mod, left, right, span }
@@ -290,23 +324,40 @@ fn emit_while(
                         collect_vars_expr(value, &mut non_ring_vars);
                     }
                 }
-                Stmt::Let { value, .. } | Stmt::Expr { expr: value, .. } => {
+                Stmt::Let { name, value, .. } => {
+                    if expr_has_control_flow(value) {
+                        can_analyze = false;
+                        break;
+                    }
+                    shadowed_vars.insert(name.clone());
                     collect_vars_expr(value, &mut non_ring_vars);
                 }
-                Stmt::Assign { target: AssignTarget::Index(_, ix), value, .. } => {
+                Stmt::Expr { expr: value, .. } => {
+                    if expr_has_control_flow(value) {
+                        can_analyze = false;
+                        break;
+                    }
+                    collect_vars_expr(value, &mut non_ring_vars);
+                }
+                Stmt::Assign { target: AssignTarget::Index(arr, ix), value, .. } => {
+                    if expr_has_control_flow(ix) || expr_has_control_flow(value) {
+                        can_analyze = false;
+                        break;
+                    }
+                    non_ring_vars.insert(arr.clone());
                     collect_vars_expr(ix, &mut non_ring_vars);
                     collect_vars_expr(value, &mut non_ring_vars);
                 }
-                _ => { can_analyze = false; }
+                _ => { can_analyze = false; break; }
             }
         }
     }
 
-    // Keep only vars assigned once, never read outside ring defs, and only referencing same-mask ring vars or invariants.
+    // Keep only vars assigned once, never shadowed, never read outside ring defs.
     let mut deferred: HashMap<String, (usize, u64, &Expr)> = if can_analyze {
         ring_defs
             .into_iter()
-            .filter(|(v, _)| counts.get(v) == Some(&1) && !non_ring_vars.contains(v))
+            .filter(|(v, _)| counts.get(v) == Some(&1) && !non_ring_vars.contains(v) && !shadowed_vars.contains(v))
             .collect()
     } else {
         HashMap::new()
@@ -315,7 +366,7 @@ fn emit_while(
     // Ensure a deferred var is never read by another deferred var with a DIFFERENT modulus.
     loop {
         let mut drop_list = Vec::new();
-        for (v, (_, mask, lhs)) in &deferred {
+        for (_, (_, mask, lhs)) in &deferred {
             let mut deps = HashSet::new();
             collect_vars_expr(lhs, &mut deps);
             for d in deps {
@@ -323,10 +374,6 @@ fn emit_while(
                     if dmask != mask && !drop_list.contains(&d) {
                         drop_list.push(d.clone());
                     }
-                } else if counts.contains_key(&d) {
-                    // `d` is mutated by a non-deferred statement; still safe for `v` since `d` has its true value,
-                    // just don't drop `v`.
-                    let _ = v;
                 }
             }
         }
@@ -338,36 +385,41 @@ fn emit_while(
         }
     }
 
+    let cond_s = emit_expr(cond, cert, force_checked, wrap);
     if deferred.is_empty() {
-        out.push_str(&format!("{}while ({}) {{\n", pad, emit_expr(cond, cert, force_checked, wrap)));
+        out.push_str(&format!("{}while ({}) {{\n", pad, cond_s));
         emit_block(out, body, cert, force_checked, wrap, ind + 1, false, false);
         out.push_str(&format!("{}}}\n", pad));
         return;
     }
 
-    // Emit loop with ring-deferred wrapping uint64_t updates, then apply exact mask at loop exit.
+    // Guard exit masks via `if (cond) { do { ... } while (cond); masks; }`:
+    // zero extra instructions inside the loop and exact semantics for 0-trip loops.
     let inner_pad = indent(ind + 1);
+    let body_pad = indent(ind + 2);
     let deferred_by_idx: HashMap<usize, (&str, &Expr)> = deferred
         .iter()
         .map(|(name, (idx, _, lhs))| (*idx, (name.as_str(), *lhs)))
         .collect();
 
-    out.push_str(&format!("{}while ({}) {{\n", pad, emit_expr(cond, cert, force_checked, wrap)));
+    out.push_str(&format!("{}if ({}) {{\n", pad, cond_s));
+    out.push_str(&format!("{}do {{\n", inner_pad));
     for (idx, s) in body.stmts.iter().enumerate() {
         if let Some((vname, lhs)) = deferred_by_idx.get(&idx) {
-            out.push_str(&format!("{}{} = (int64_t)({});\n", inner_pad, vname, emit_ring_u64(lhs)));
+            out.push_str(&format!("{}{} = (int64_t)({});\n", body_pad, vname, emit_ring_u64(lhs)));
         } else {
             let single = Block { stmts: vec![s.clone()], tail: None };
-            emit_block(out, &single, cert, force_checked, wrap, ind + 1, false, false);
+            emit_block(out, &single, cert, force_checked, wrap, ind + 2, false, false);
         }
     }
-    out.push_str(&format!("{}}}\n", pad));
+    out.push_str(&format!("{}}} while ({});\n", inner_pad, cond_s));
 
     let mut exit_masks: Vec<(&String, u64)> = deferred.iter().map(|(k, (_, m, _))| (k, *m)).collect();
     exit_masks.sort_by_key(|(k, _)| *k);
     for (name, mask) in exit_masks {
-        out.push_str(&format!("{}{} = (int64_t)((uint64_t)({}) & {}ULL);\n", pad, name, name, mask));
+        out.push_str(&format!("{}{} = (int64_t)((uint64_t)({}) & {}ULL);\n", inner_pad, name, name, mask));
     }
+    out.push_str(&format!("{}}}\n", pad));
 }
 
 fn emit_expr(e: &Expr, cert: &ProofCert, force_checked: bool, wrap: bool) -> String {
